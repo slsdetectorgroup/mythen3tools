@@ -38,11 +38,22 @@ def synthetic(thr, sgn, nch=60, seed=0, poisson=False):
     return np.hstack([dead, hot, y]), flex, noise, A, cs
 
 
+def with_baseline(thr, sgn):
+    """synthetic() with a linear baseline p0 + p1*thr under the good channels."""
+    data, flex, noise, A, cs = synthetic(thr, sgn)
+    p0, p1 = 150.0, (-0.1 if sgn else 0.1)
+    data = data.copy()
+    data[:, 6:] += np.rint(p0 + p1 * thr[:, None]).astype(np.int32)
+    return data, flex, noise, A, cs, p0, p1
+
+
 @pytest.fixture(autouse=True)
 def reset_sign():
     fsc.sign = True
+    fsc.fit_baseline = True
     yield
     fsc.sign = True
+    fsc.fit_baseline = True
 
 
 @pytest.mark.parametrize("thr,sgn", [(THR_DESC, True), (THR_ASC, True), (THR_DESC, False), (THR_ASC, False)])
@@ -131,9 +142,48 @@ def test_records_carry_the_fitted_range_and_evaluate_matches_the_model():
     assert (rec["hi"][good] == 1400).all()                      # the baseline end is always fitted
     assert (rec["lo"][good] > 900).all()                        # the noise end is cut away
     assert (rec[~good]["lo"] == 0).all() and (rec[~good]["hi"] == 0).all()
+    assert not rec["p0"].any() and not rec["p1"].any()          # the baseline is fixed at zero by default
     valid = fsc.fit_range(THR_DESC, data, 6000)
     np.testing.assert_array_equal(rec["lo"][good], [THR_DESC[valid[:, i]].min() for i in np.flatnonzero(good)])
     y = fsc.evaluate(THR_DESC, rec[6])
     np.testing.assert_allclose(y, fsc.scurve(THR_DESC.astype(float), 0, 0, rec["flex"][6], rec["noise"][6], rec["ampl"][6], rec["cs"][6]))
     f, n, a, c, counts = fsc.fit_all(THR_DESC, data, [])     # the tuple API is the same records
     np.testing.assert_array_equal(f, rec["flex"])
+
+
+@pytest.mark.parametrize("thr,sgn", [(THR_DESC, True), (THR_ASC, True), (THR_DESC, False), (THR_ASC, False)])
+def test_free_baseline_is_part_of_the_target_counts(thr, sgn):
+    data, flex, noise, A, cs, p0, p1 = with_baseline(thr, sgn)
+    fsc.sign = sgn
+    fsc.fit_baseline = True
+    fsc.init_params(1500, 3000)
+    rec = fsc.fit_all_records(thr, data, [])
+    assert not (rec["flex"][:6] > 0).any(), "dead and hot channels must be rejected"
+    r = rec[6:]
+    assert (r["flex"] > 0).all()
+    assert np.abs(r["flex"] - flex).max() < 0.5
+    # the target is the model value at the inflection point, baseline included
+    np.testing.assert_allclose(r["counts"], r["ampl"] / 2 + r["p0"] + r["p1"] * r["flex"])
+    assert np.abs(r["counts"] - (A / 2 + p0 + p1 * flex)).max() < 5
+    assert (np.abs(r["counts"] - r["ampl"] / 2) > 20).all(), "A/2 alone misses the baseline"
+    valid = fsc.fit_range(thr, data, 6000)[:, 6]
+    truth = model(thr, flex[:1], noise[:1], A[:1], cs[:1], sgn)[:, 0] + p0 + p1 * thr
+    assert np.abs(fsc.evaluate(thr, rec[6]) - truth)[valid].max() < 1
+    f, n, a, c, counts = fsc.fit_all(thr, data, [])          # the tuple API carries the same target
+    np.testing.assert_array_equal(counts, rec["counts"])
+
+
+@pytest.mark.parametrize("sgn", [True, False])
+def test_single_channel_result_carries_the_baseline(sgn):
+    data, flex, noise, A, cs, p0, p1 = with_baseline(THR_DESC, sgn)
+    fsc.sign = sgn
+    fsc.fit_baseline = True
+    params = fsc.init_params(1500, 3000)
+    r = fsc.fit_scurve(THR_DESC, data[:, 6], params)
+    assert r.success and r.params["pedestal"].value != 0
+    rec = fsc.fit_all_records(THR_DESC, data[:, 6:7], [])[0]
+    # pedestal / pedslope hold aare's p0 + p1*th in the sign convention of scurve()
+    np.testing.assert_allclose(r.best_fit, fsc.evaluate(THR_DESC, rec))
+    valid = fsc.fit_range(THR_DESC, data, 6000)[:, 6]
+    truth = model(THR_DESC, flex[:1], noise[:1], A[:1], cs[:1], sgn)[:, 0] + p0 + p1 * THR_DESC
+    assert np.abs(r.best_fit - truth)[valid].max() < 1

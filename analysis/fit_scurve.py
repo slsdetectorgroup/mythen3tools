@@ -5,8 +5,11 @@ The model is the one used before with lmfit,
     y(th) = A/2 * (1 + erf(s*(flex - th) / (noise*sqrt(2)))) * (1 + s*cs*(flex - th))
 
 with s = +1 (``sign`` True, counts fall with rising threshold) or -1. It is
-aare's FallingScurve / RisingScurve with the baseline p0, p1 fixed at zero,
-mu = flex, sigma = noise, A = amplitude and C = -s*A*cs.
+aare's FallingScurve / RisingScurve with mu = flex, sigma = noise,
+A = amplitude and C = -s*A*cs. The linear baseline p0 + p1*th is fitted by
+default: p0 and p1 are kept in the fit records and included in the target
+counts (the model value at the inflection point). Set ``fit_baseline`` to
+False to fix the baseline at zero, which is the model of the lmfit version.
 
 All channels of a scan are fitted in one multi-threaded call with aare's
 variable-projection solver (about 30 ms for 1280 channels, 100 steps). The
@@ -28,6 +31,7 @@ import aare
 import read_mythen as my3
 
 sign = True
+fit_baseline = True      # fit the baseline p0 + p1*th; False fixes it at zero
 n_threads = min(8, os.cpu_count() or 1)
 minimizer = aare.Minimizer.VarPro
 max_calls = 100
@@ -39,10 +43,12 @@ _cfg = {"flex0": 1300.0, "ampl0": 3000.0, "noise0": 20.0, "cs0": 0.0005,
 NOISE_LIMITS = (5.0, 200.0)
 FLEX_LIMITS = (200.0, 2800.0)
 
-# one record per channel: the fitted parameters, the model value at the
-# inflection point (A/2) and the threshold range the fit used; all zero
-# for a channel without a fit
+# one record per channel: the fitted parameters, the baseline p0 + p1*th
+# (zero if fit_baseline is off), the model value at the inflection point
+# (A/2 + p0 + p1*flex) and the threshold range the fit used; all zero for a
+# channel without a fit
 FIT_DTYPE = np.dtype([("flex", "f8"), ("noise", "f8"), ("ampl", "f8"), ("cs", "f8"),
+                      ("p0", "f8"), ("p1", "f8"),
                       ("counts", "f8"), ("lo", "f8"), ("hi", "f8")])
 
 
@@ -84,13 +90,16 @@ class FitResult:
         def __init__(self, value):
             self.value = value
 
-    def __init__(self, thresholds, flex, noise, ampl, cs, success):
+    def __init__(self, thresholds, flex, noise, ampl, cs, success, p0=0.0, p1=0.0):
         self.success = bool(success)
-        self.params = {"pedestal": self._Par(0.0), "pedslope": self._Par(0.0),
+        # aare's baseline p0 + p1*th in the pedestal - pedslope*th*s form of scurve()
+        pedestal, pedslope = float(p0), -float(p1) * (1 if sign else -1)
+        self.params = {"pedestal": self._Par(pedestal), "pedslope": self._Par(pedslope),
                        "flex": self._Par(flex), "noise": self._Par(noise),
                        "amplitude": self._Par(ampl), "chargesharing": self._Par(cs)}
         th = np.asarray(thresholds, dtype=float)
-        self.best_fit = scurve(th, 0, 0, flex, noise, ampl, cs) if self.success else np.zeros_like(th)
+        self.best_fit = (scurve(th, pedestal, pedslope, flex, noise, ampl, cs)
+                         if self.success else np.zeros_like(th))
         self.init_fit = self.best_fit
 
 
@@ -143,8 +152,9 @@ def _model():
     ampl0 = cfg["ampl0"]
     m = (aare.FallingScurve if sign else aare.RisingScurve)(
         minimizer=minimizer, max_calls=max_calls, compute_errors=True)
-    m.FixParameter("p0", 0.0)
-    m.FixParameter("p1", 0.0)
+    if not fit_baseline:
+        m.FixParameter("p0", 0.0)
+        m.FixParameter("p1", 0.0)
     m.SetParLimits("sigma", *NOISE_LIMITS)
     m.SetParameter("sigma", cfg["noise0"])
     if cfg["fix_ampl"] is not None:
@@ -163,9 +173,10 @@ def _model():
 
 
 def evaluate(thresholds, rec):
-    """Model counts at ``thresholds`` for one fit record (p0 = p1 = 0)."""
-    return scurve(np.asarray(thresholds, dtype=float), 0.0, 0.0,
-                  float(rec["flex"]), float(rec["noise"]), float(rec["ampl"]), float(rec["cs"]))
+    """Model counts at ``thresholds`` for one fit record, baseline included."""
+    th = np.asarray(thresholds, dtype=float)
+    return (scurve(th, 0.0, 0.0, float(rec["flex"]), float(rec["noise"]), float(rec["ampl"]), float(rec["cs"]))
+            + float(rec["p0"]) + float(rec["p1"]) * th)
 
 
 def fit_all(thresholds, data, chanmask=[]):
@@ -173,7 +184,8 @@ def fit_all(thresholds, data, chanmask=[]):
 
     Returns flex, noise, ampl, cs, counts per channel, zero for channels in
     ``chanmask`` and for channels whose fit failed or ended on a limit.
-    ``counts`` is the model value at the inflection point, A/2."""
+    ``counts`` is the model value at the inflection point: A/2 plus the
+    baseline p0 + p1*flex, which is zero if ``fit_baseline`` is off."""
     rec = fit_all_records(thresholds, data, chanmask)
     return rec["flex"], rec["noise"], rec["ampl"], rec["cs"], rec["counts"]
 
@@ -207,9 +219,10 @@ def fit_all_records(thresholds, data, chanmask=[]):
     m.SetParLimits("mu", max(x[0] - 10, FLEX_LIMITS[0]), min(x[-1] + 10, FLEX_LIMITS[1]))
     r = m.fit(x, y[None], y_err[None], n_threads=n_threads)
     par, err, chi2 = r["par"][0], r["par_err"][0], r["chi2"][0]
-    mu, sigma, A, C = par[:, 2], par[:, 3], par[:, 4], par[:, 5]
+    p0, p1, mu, sigma, A, C = (par[:, i] for i in range(6))
 
-    free = [i for i, name in enumerate(m.GetParNames()) if name not in ("p0", "p1")
+    free = [i for i, name in enumerate(m.GetParNames())
+            if not (name in ("p0", "p1") and not fit_baseline)
             and not (name == "A" and cfg["fix_ampl"] is not None)
             and not (name == "C" and cfg["fix_cs"] is not None)]
     good = (chi2 > 0) & (A > 0) & ~(err[:, free] == 0).any(axis=1)
@@ -221,7 +234,11 @@ def fit_all_records(thresholds, data, chanmask=[]):
     rec["noise"] = np.where(good, sigma, 0.0)
     rec["ampl"] = np.where(good, A, 0.0)
     rec["cs"] = np.where(good, (-C if sign else C) / np.where(A != 0, A, 1), 0.0)
-    rec["counts"] = np.where(good, 0.5 * A, 0.0)
+    rec["p0"] = np.where(good, p0, 0.0)
+    rec["p1"] = np.where(good, p1, 0.0)
+    # Model value at the inflection point: the erf factor is 1/2 and the
+    # charge-sharing term vanishes there, the baseline does not.
+    rec["counts"] = np.where(good, 0.5 * A + p0 + p1 * mu, 0.0)
     thr_used = np.ma.masked_array(np.broadcast_to(thr[:, None], valid.shape), mask=~valid)
     rec["lo"] = np.where(good, thr_used.min(axis=0).filled(0.0), 0.0)
     rec["hi"] = np.where(good, thr_used.max(axis=0).filled(0.0), 0.0)
@@ -231,8 +248,9 @@ def fit_all_records(thresholds, data, chanmask=[]):
 
 def fit_scurve(x, y, params=None, e=None):
     """Fit one channel; returns a FitResult."""
-    flex, noise, ampl, cs, counts = fit_all(x, np.asarray(y)[:, None])
-    return FitResult(x, flex[0], noise[0], ampl[0], cs[0], flex[0] > 0)
+    rec = fit_all_records(x, np.asarray(y)[:, None])[0]
+    return FitResult(x, rec["flex"], rec["noise"], rec["ampl"], rec["cs"], rec["flex"] > 0,
+                     rec["p0"], rec["p1"])
 
 
 def fit_file(fname, ncounters, dr, smin, smax, ff, aa):
@@ -250,7 +268,8 @@ def fit_file(fname, ncounters, dr, smin, smax, ff, aa):
     mod_noise = result.params['noise'].value
     mod_ampl = result.params['amplitude'].value
     mod_cs = result.params['chargesharing'].value
-    mod_counts = scurve(mod_flex, 0, 0, mod_flex, mod_noise, mod_ampl, mod_cs)
+    mod_counts = scurve(mod_flex, result.params['pedestal'].value, result.params['pedslope'].value,
+                        mod_flex, mod_noise, mod_ampl, mod_cs)
 
     flex, noise, ampl, cs, counts = fit_all(thr, data)
 
