@@ -187,3 +187,95 @@ def test_single_channel_result_carries_the_baseline(sgn):
     valid = fsc.fit_range(THR_DESC, data, 6000)[:, 6]
     truth = model(THR_DESC, flex[:1], noise[:1], A[:1], cs[:1], sgn)[:, 0] + p0 + p1 * THR_DESC
     assert np.abs(r.best_fit - truth)[valid].max() < 1
+
+
+# ---------------------------------------------------------- automatic noise cut
+def noisy_scan(thr, sgn, seed=3, nch=400, doubling=5.0):
+    """Poisson S-curves on a baseline with a noise peak that doubles every
+    ``doubling`` DAC towards the plateau end. The illumination changes by a
+    factor five across the channels, so no single plateau value fits all."""
+    rng = np.random.default_rng(seed)
+    flex = rng.normal(1160, 22, nch)
+    noise = rng.normal(37, 2, nch)
+    A = np.linspace(400, 2000, nch)
+    cs = rng.normal(0.003, 0.0004, nch).clip(0.001)
+    s = 1 if sgn else -1
+    x = thr if sgn else 2300 - thr                      # mirror for rising S-curves
+    y = model(x, flex, noise, A, cs, True) + 0.08 * A
+    onset = 920 + 0.5 * (flex - 1160) + rng.normal(0, 9, nch)
+    y = y + np.minimum(300 * 2.0 ** ((onset - x[:, None]) / doubling), 3e6)
+    truth = flex if sgn else 2300 - flex
+    return rng.poisson(y).astype(np.int32), truth, onset if sgn else 2300 - onset
+
+
+@pytest.mark.parametrize("thr,sgn", [(THR_DESC, True), (THR_ASC, True), (THR_DESC, False), (THR_ASC, False)])
+def test_automatic_cut_needs_no_expected_plateau(thr, sgn):
+    data, flex, onset = noisy_scan(thr, sgn)
+    fsc.sign = sgn
+    fsc.init_params(1500)
+    rec = fsc.fit_all_records(thr, data)
+    good = rec["flex"] > 0
+    assert good.mean() > 0.99
+    err = (rec["flex"] - flex)[good]
+    assert abs(np.median(err)) < 0.6, "the noise must not pull the thresholds"
+    assert np.percentile(np.abs(err), 95) < 8
+    # the fitted range stops well before each channel's own noise
+    end = rec["lo"] if sgn else rec["hi"]
+    gap = (end - onset if sgn else onset - end)[good]
+    assert np.percentile(gap, 5) > 5
+    info = fsc.last_auto_info
+    # true value 5; the uneven illumination makes the median curve read it a little long
+    assert 4 < info["doubling"] < 9 and info["margin"] == pytest.approx(6 * info["doubling"])
+    assert info["window"][0] < info["window"][1]
+
+
+def test_expected_plateau_cut_is_biased_where_the_automatic_one_is_not():
+    data, flex, _ = noisy_scan(THR_DESC, True)
+    fsc.init_params(1500)
+    auto = fsc.fit_all_records(THR_DESC, data)
+    fsc.init_params(1500, 4000)                         # generous plateau: noise points get in
+    fixed = fsc.fit_all_records(THR_DESC, data)
+    both = (auto["flex"] > 0) & (fixed["flex"] > 0)
+    assert np.median((fixed["flex"] - flex)[both]) > 2
+    assert abs(np.median((auto["flex"] - flex)[both])) < 0.6
+    assert (auto["flex"] > 0).sum() >= (fixed["flex"] > 0).sum()
+
+
+def test_automatic_cut_keeps_a_scan_without_noise_whole():
+    data, flex, _ = noisy_scan(np.arange(1400, 1000 - 5, -5), True)     # stops before the noise
+    fsc.init_params(1500)
+    rec = fsc.fit_all_records(np.arange(1400, 1000 - 5, -5), data)
+    good = rec["flex"] > 0
+    assert good.mean() > 0.99
+    assert (rec["lo"][good] == 1000).mean() > 0.95
+    assert fsc.last_auto_info["onset"] is None and fsc.last_auto_info["margin"] == fsc.NOISE_MARGIN_DEFAULT
+
+
+def test_automatic_cut_without_an_edge_fits_nothing():
+    rng = np.random.default_rng(0)
+    flat = rng.poisson(20, (len(THR_DESC), 50)).astype(np.int32)
+    fsc.init_params(1500)
+    for data in (flat, np.zeros_like(flat)):
+        rec = fsc.fit_all_records(THR_DESC, data)
+        assert not rec["flex"].any() and fsc.last_auto_info is None
+    assert fsc.auto_fit_range(THR_DESC, flat) is None
+
+
+def test_automatic_cut_on_a_real_scan():
+    ref = np.load(ROOT / "tests" / "data" / "mythen3_thrscan_lmfit.npz")
+    fsc.init_params(1500)
+    rec = fsc.fit_all_records(ref["thr"], ref["data"])
+    good = rec["flex"] > 0
+    assert good.sum() >= 1240
+    assert (rec["lo"][good] > 900).mean() > 0.4, "the scan runs into the noise of many channels"
+    both = good & (ref["flex"] > 0)
+    assert abs(np.median(rec["flex"][both] - ref["flex"][both])) < 3
+
+
+def test_init_params_selects_the_cut(capsys):
+    assert fsc.init_params(1500)["ampl0"] is None
+    assert fsc.init_params(1500, None)["ampl0"] is None
+    assert fsc.init_params(1500, 3000)["ampl0"] == 3000
+    capsys.readouterr()
+    assert fsc.init_params(1500, 40)["ampl0"] == fsc.MIN_AMPL0
+    assert "raised to 100" in capsys.readouterr().out

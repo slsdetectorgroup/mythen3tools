@@ -22,7 +22,27 @@ def get_sign():
 
 
 
+def per_module_nph(nph, nmod):
+    """Expected plateau counts as a list with one entry per module.
+
+    None selects the automatic noise cut of fit_scurve for every module, a
+    single number is used for all modules, and a list must have one entry
+    per module; an entry may be None to use the automatic cut for that
+    module only. A list of the wrong length is an error, raised here so
+    that it shows up before any scan is taken."""
+    if nph is None or np.isscalar(nph):
+        return [nph] * nmod
+    nph = list(nph)
+    if len(nph) != nmod:
+        raise ValueError(f"nph has {len(nph)} entries for {nmod} modules;"
+                         " give one per module, a single number, or None for the automatic noise cut")
+    return nph
+
+
 def find_target_threshold(data, smin, smax, initNPh, initFlex, chanmask, nSigma=5, outFname=None):
+    """Fit the S-curves of one module and return the target threshold, the
+    target counts per channel and the fit records. ``initNPh`` is the
+    expected plateau; None takes the noise cut from the data."""
 
     if (data.shape[0]>1):
         sstep=(smax-smin)/(data.shape[0]-1)
@@ -274,6 +294,7 @@ def trim_f(d,rx,minthr, maxthr, thrstep, nph, chanmask, nsigma=5, verbose=1):
     
     counters=d.counters
     nmod=len(d.hostname)
+    nph=per_module_nph(nph, nmod)
     #sp=scanParameters()
 
     fn=d.fname
@@ -511,6 +532,7 @@ def test_trimming(d,rx,minthr, maxthr, thrstep, nph, chanmask, verbose=1):
     
     counters=d.counters
     nmod=len(d.hostname)
+    nph=per_module_nph(nph, nmod)
     fn=d.fname
     ind=d.findex
 
@@ -624,6 +646,7 @@ def trim(ff, d,rx,minthr, maxthr, thrstep,nph, nsigma, chanmask, verbose=1):
     
 
     nmod=len(d.hostname)
+    nph=per_module_nph(nph, nmod)      # None: noise cut from the data; fails here, before any scan, if the list is too short
 
     print("starting trimming", d.settings, minthr, maxthr, thrstep)
     timer.reset()

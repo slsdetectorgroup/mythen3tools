@@ -145,3 +145,21 @@ def test_find_target_threshold_returns_inflection_points():
     assert (fit["hi"][flex > 0] == 1400).all() and (fit["lo"][flex > 0] >= 900).all()
     assert 1200 < thr0 < 1300
     assert len(quiet(trimming.find_target_threshold_pool, [ref["data"], 1400, 900, 3000, 1500, 3, None, []])) == 2
+
+
+def test_per_module_nph():
+    assert trimming.per_module_nph(None, 3) == [None, None, None]
+    assert trimming.per_module_nph(2000, 2) == [2000, 2000]
+    assert trimming.per_module_nph([3000, None], 2) == [3000, None]
+    with pytest.raises(ValueError, match="8 entries for 12 modules"):
+        trimming.per_module_nph([1200] * 8, 12)
+
+
+def test_find_target_threshold_without_expected_plateau():
+    ref = np.load(ROOT / "tests" / "data" / "mythen3_thrscan_lmfit.npz")
+    thr0, counts, fit = quiet(trimming.find_target_threshold, ref["data"], 1400, 900, None, 1500, [3], 3, None)
+    flex = fit["flex"]
+    assert flex[3] == 0 and (flex > 0).sum() >= 1240
+    assert trimming.fsc.last_auto_info is not None
+    assert 1200 < thr0 < 1300
+    assert (counts > 0).all()

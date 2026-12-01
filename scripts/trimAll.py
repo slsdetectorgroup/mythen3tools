@@ -10,7 +10,11 @@ energy=8000
 #5400
 exptime=0.1
 findex=103
-nph=[3000,1200, 1200,1200, 1200,1200, 1200,1200 ]#,4000, 4000, 3000]
+# Expected plateau counts for the noise cut of the S-curve fit. None takes the
+# cut from the data (fit_scurve.auto_fit_range). To force the old cut give one
+# number, or a list with one entry per module (None entries stay automatic).
+nph=None
+#nph=[3000,1200, 1200,1200, 1200,1200, 1200,1200 ]#,4000, 4000, 3000]
 #nph=[4000, 4000]
 #chanmask=[[],[]]
 chanmask=[[],[],[],[],[],[],[],[]]
