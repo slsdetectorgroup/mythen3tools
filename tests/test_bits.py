@@ -28,6 +28,12 @@ def test_clearbit_doesnt_change_type():
     assert isinstance(ret, np.uint8)
 
 
+def test_clearbit_arr_on_unsigned_array():
+    arr = np.full(4, 0xFF, dtype=np.uint8)
+    clearbit_arr(7, arr)
+    assert arr.dtype == np.uint8 and (arr == 0x7F).all()
+
+
 def test_setbit_on_array_element():
     arr = np.zeros(10, dtype=np.uint64)
     arr[5] = setbit(0, arr[5])
