@@ -28,7 +28,12 @@ automatic (``init_params(flex0)``, the default)
     than ``NOISE_NSIGMA`` standard deviations above the line. The fit stops
     a safety margin before that point, ``NOISE_MARGIN_DOUBLINGS`` times the
     distance over which the noise doubles (measured on the median curve).
-    The amplitude limits are taken from the counts in the plateau window.
+    The amplitude limits are taken from the counts in the plateau window,
+    0.1 to ``AUTO_AMPL_MAX`` times the estimate: wide enough for the strips
+    at the module edges, which count about twice as much as the others.
+    Frames in which all channels count a burst are not taken for the edge:
+    it is searched on a despiked median curve and has to rise above the
+    scatter of the baseline.
 
 expected plateau (``init_params(flex0, nph)``)
     The fit range ends 10 DAC before the counts exceed ``2*nph``, and the
@@ -46,6 +51,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy.special import erf
 from scipy.signal import argrelextrema
+from scipy.ndimage import median_filter
 import aare
 import read_mythen as my3
 
@@ -71,6 +77,8 @@ NOISE_ONSET_GUARD = 30.0       # the window stays this far from the noise onset 
 NOISE_NSIGMA = 4.0             # a point this far above the plateau line counts as noise
 NOISE_MARGIN_DOUBLINGS = 6.0   # safety margin behind the first noise point, in noise doubling lengths
 NOISE_MARGIN_DEFAULT = 30.0    # margin (DAC) when the doubling length cannot be measured
+DESPIKE_POINTS = 5             # running median over the median curve; removes bursts of up to two frames
+AUTO_AMPL_MAX = 4.0            # upper amplitude limit, in units of the amplitude estimate
 
 # what the last automatic cut found (edge, plateau window, noise onset and
 # doubling length, margin, amplitude estimate), None if it found no edge
@@ -198,22 +206,33 @@ def _median_curve(xs, ys):
     counts (nsteps, nchan) in that order. Returns None if the median curve
     has no edge, else a dict with the edge position and width, the baseline,
     the noise onset (None if the scan does not reach it), the plateau window
-    ``win_lo``..``win_hi`` and the median curve itself."""
+    ``win_lo``..``win_hi`` and the median curve itself.
+
+    Frames in which every channel counts a burst (seen at the baseline of
+    some modules) must not be taken for the edge. The edge is therefore
+    searched on a running median of the median curve, which removes single
+    bursts, and it has to rise above the scatter of the baseline points,
+    which covers bursts too frequent for the running median."""
     n = len(xs)
     if n < 12:
         return None
     step = float(np.median(np.abs(np.diff(xs))))
     med = np.median(ys, axis=1).astype(float)
-    sm = np.convolve(np.pad(med, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+    clean = median_filter(med, size=DESPIKE_POINTS, mode="mirror")
+    sm = np.convolve(np.pad(clean, 1, mode="edge"), np.ones(3) / 3, mode="valid")
     rise = np.diff(sm)                                  # per step, towards the plateau
-    base = float(np.median(med[:max(3, n // 10)]))
+    nbase = max(3, n // 10)
+    base = float(np.median(clean[:nbase]))
+    # smallest level that counts as the edge: above the Poisson noise of the
+    # baseline and above what its points scatter by
+    level = base + 3 * np.sqrt(base + 1) + 2 * (float(med[:nbase].max()) - base)
     # follow the slope up the edge until it has dropped to half its maximum
     top, ipk, drop = 0.0, 0, None
     for i in range(len(rise) - 1):
         if rise[i] > top:
             top, ipk = rise[i], i
         if (i > ipk + 1 and rise[i] < 0.5 * top and rise[i + 1] < 0.5 * top
-                and sm[ipk] > base + 3 * np.sqrt(base + 1)):
+                and sm[ipk] > level):
             drop = i
             break
     if drop is None:                                    # the scan ends on the edge
@@ -334,7 +353,9 @@ def auto_fit_range(thresholds, data):
     return valid, ampl0, report
 
 
-def _model(ampl0):
+def _model(ampl0, ampl_max=2.0):
+    """The aare model with its limits; the amplitude may reach ``ampl_max``
+    times ``ampl0``."""
     cfg = _cfg
     m = (aare.FallingScurve if sign else aare.RisingScurve)(
         minimizer=minimizer, max_calls=max_calls, compute_errors=True)
@@ -346,15 +367,15 @@ def _model(ampl0):
     if cfg["fix_ampl"] is not None:
         m.FixParameter("A", cfg["fix_ampl"])
     else:
-        m.SetParLimits("A", 0.1 * ampl0, 2 * ampl0)
+        m.SetParLimits("A", 0.1 * ampl0, ampl_max * ampl0)
     if cfg["fix_cs"] is not None:
         # C = -s*A*cs; only cs = 0 is exact for a free amplitude
         aref = cfg["fix_ampl"] if cfg["fix_ampl"] is not None else ampl0
         m.FixParameter("C", -aref * cfg["fix_cs"] if sign else aref * cfg["fix_cs"])
     elif sign:
-        m.SetParLimits("C", -2 * ampl0, 0.0)
+        m.SetParLimits("C", -ampl_max * ampl0, 0.0)
     else:
-        m.SetParLimits("C", 0.0, 2 * ampl0)
+        m.SetParLimits("C", 0.0, ampl_max * ampl0)
     return m
 
 
@@ -387,7 +408,9 @@ def fit_all_records(thresholds, data, chanmask=[]):
     cfg = _cfg
     global last_auto_info
     ampl0 = cfg["ampl0"]
+    ampl_max = 2.0
     if ampl0 is None:                                    # noise cut from the data
+        ampl_max = AUTO_AMPL_MAX
         auto = auto_fit_range(thr, data)
         if auto is None:
             last_auto_info = None
@@ -415,7 +438,7 @@ def fit_all_records(thresholds, data, chanmask=[]):
             y[ich, :good[0]] = y[ich, good[0]]
             y[ich, good[-1] + 1:] = y[ich, good[-1]]
 
-    m = _model(ampl0)
+    m = _model(ampl0, ampl_max)
     m.SetParLimits("mu", max(x[0] - 10, FLEX_LIMITS[0]), min(x[-1] + 10, FLEX_LIMITS[1]))
     r = m.fit(x, y[None], y_err[None], n_threads=n_threads)
     par, err, chi2 = r["par"][0], r["par_err"][0], r["chi2"][0]
