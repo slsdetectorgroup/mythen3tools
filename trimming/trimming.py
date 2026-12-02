@@ -33,6 +33,7 @@ from slsdet import detectorSettings
 from trimrun import TrimRun, StepError, STEPS, SCAN_STEPS, scan_values
 from trimanalysis import *
 import trimanalysis
+import trimconfig
 
 
 def search_trimbits(d,rx,counts,verbose=1):
@@ -155,11 +156,13 @@ def _set_vth(d, ic, vth):
         dac[imod]=int(vth[imod])
 
 
-def new_run(d, ff, minthr, maxthr, thrstep, nph, nsigma, chanmask, path=None, counter=0, write_raw=False):
+def new_run(d, ff, minthr, maxthr, thrstep, nph, nsigma, chanmask, path=None, counter=0, write_raw=False,
+            **extra):
     """Start the run file of a trimming with the detector as it is set up now
     (gain, settings, exposure time, high voltage, vicin). The file is
     <d.fpath>/<ff>_<d.findex>.h5 unless ``path`` is given; an existing file
-    is replaced."""
+    is replaced. ``extra`` are further configuration values, see
+    trimrun.DEFAULT_CONFIG."""
     serials=d.getModuleId()
     nmod=len(d.hostname)
     nph=per_module_nph(nph, nmod)      # fails here, before any scan, if the list is too short
@@ -169,7 +172,7 @@ def new_run(d, ff, minthr, maxthr, thrstep, nph, nsigma, chanmask, path=None, co
                 exptime=float(d.exptime), highvoltage=int(_one(d.highvoltage)), vicin=int(d.dacs.vicin[0]),
                 dr=int(d.dr),
                 threshold_scan=(minthr, maxthr, thrstep), nsigma=nsigma, nph=nph,
-                sign=bool(get_sign()), write_raw=write_raw)
+                sign=bool(get_sign()), write_raw=write_raw, **extra)
     if path is None:
         path=Path(str(d.fpath))/f"{ff}_{int(d.findex)}.h5"
     run=TrimRun.create(path, config, serials, chanmask, d.dacs.to_array(), overwrite=True)
@@ -370,3 +373,53 @@ def trim(ff, d,rx,minthr, maxthr, thrstep,nph, nsigma, chanmask, verbose=1, writ
     vth=np.repeat(run.read("threshold", "vth")[None,:], 3, axis=0)
     trimbits=np.repeat(run.read("trimbits", "trimbits"), 3, axis=1).T
     return vth,run.read("vtrim", "vtrim"),trimbits
+
+
+###########################################################
+# Trimming from a configuration file (trimconfig)
+###########################################################
+
+GAIN_MODES={"defaultGain": setDefaultMode, "highestGain": setHighestGainMode, "lowGain": setLowGainMode,
+            "superHighGain": setSuperHighGainMode, "lowestGain": setLowestGainMode}
+
+
+def trim_config(d, rx, cfg, gain):
+    """Run the steps of the configuration ``cfg`` (trimconfig.load_config)
+    for one of its gain modes; ``d`` and ``rx`` may be None with analyze_only.
+
+    With 'threshold' among the steps (and a detector) the detector is set up
+    from the configuration and a new run file is started. Otherwise the
+    steps are run on the existing run file. Returns the TrimRun."""
+    steps=cfg["steps"]
+    ff=trimconfig.run_name(cfg, gain)
+    if "threshold" in steps and not cfg["analyze_only"]:
+        nmod=len(d.hostname)
+        nph=trimconfig.per_module_nph(cfg, nmod)        # both fail here, before the detector is touched
+        chanmask=trimconfig.chanmask_lists(cfg, nmod)
+        d.exptime=cfg["exptime"]
+        d.findex=cfg["findex"]
+        d.dacs.vicin=cfg["vicin"]
+        d.highvoltage=cfg["highvoltage"]
+        d.stopReceiver()
+        d.rx_zmqstream=1
+        d.rx_zmqfreq=1
+        GAIN_MODES[gain["gain"]](d)
+        d.settings=getattr(detectorSettings, trimconfig.SETTINGS_NAME[gain["settings"]])
+        d.fpath=str(trimconfig.run_folder(cfg, gain))+'/'
+        d.fname=ff
+        d.counters=[0,1,2]
+        print("starting trimming", d.fpath, ff, gain["minthr"], cfg["maxthr"], cfg["thrstep"])
+        run=new_run(d, ff, gain["minthr"], cfg["maxthr"], cfg["thrstep"], nph, cfg["nsigma"], chanmask,
+                    path=trimconfig.run_path(cfg, gain), write_raw=cfg["write_raw"],
+                    nsigma_vtrim=cfg["nsigma_vtrim"])
+    else:
+        run=continue_run(cfg, gain)
+        print("continuing trimming", run.path, "steps", steps)
+    run.set_source(cfg.get("source", ""), cfg.get("source_file", ""))
+    timer.reset()
+    try:
+        run_steps(d, rx, run, steps, analyze_only=cfg["analyze_only"], plot=cfg["plot"], force=cfg["force"])
+    finally:
+        timer.report("Trimming steps")
+        print(run.summary())
+    return run

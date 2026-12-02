@@ -3,7 +3,8 @@
 The trimming is done in five steps, each with a group of its own in the file:
 
     /config      attributes: name, findex, counter, gaincaps, settings, exptime,
-                 highvoltage, vicin, dr, scan ranges, nsigma, nph, ...
+                 highvoltage, vicin, dr, scan ranges, nsigma, nph, ...; created,
+                 git_commit; source, source_file (the configuration file)
         serials  [nmod]          module serial numbers
         chanmask [nmod, 1280]    True for channels left out of the analysis
         dacs     [ndac, nmod]    dacs of the detector when the run was created
@@ -162,7 +163,7 @@ class TrimRun:
         """The configuration as a dict; ``nph`` is a list with one entry per
         module, None where the noise cut is taken from the data."""
         with h5py.File(self.path, "r") as f:
-            attrs = dict(f["config"].attrs)
+            attrs = {k: v for k, v in f["config"].attrs.items() if k in DEFAULT_CONFIG}
             nmod = len(f["config/serials"])
         cfg = {}
         for key, value in attrs.items():
@@ -200,6 +201,29 @@ class TrimRun:
                     if value.shape != (3,) or value[2] == 0:
                         raise ValueError(f"{key} must be (start, stop, step) with a step, got {value}")
                 f["config"].attrs[key] = value
+
+    def set_chanmask(self, chanmask):
+        """Replace the masked channels: a list of channel lists, one per module."""
+        with h5py.File(self.path, "a") as f:
+            mask = np.zeros(f["config/chanmask"].shape, dtype=bool)
+            if len(chanmask) != len(mask):
+                raise ValueError(f"chanmask has {len(chanmask)} entries for {len(mask)} modules")
+            for imod, channels in enumerate(chanmask):
+                mask[imod, np.asarray(list(channels), dtype=int)] = True
+            f["config/chanmask"][...] = mask
+
+    @property
+    def source(self):
+        """Text and path of the configuration file the run was last driven
+        with, ('', '') if there was none."""
+        with h5py.File(self.path, "r") as f:
+            a = f["config"].attrs
+            return str(a.get("source", "")), str(a.get("source_file", ""))
+
+    def set_source(self, text, path=""):
+        with h5py.File(self.path, "a") as f:
+            f["config"].attrs["source"] = text
+            f["config"].attrs["source_file"] = str(path)
 
     # ---------------------------------------------------------------- state
     def status(self, step):

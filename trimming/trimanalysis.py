@@ -20,6 +20,7 @@ import numpy as np
 
 import fit_scurve as fsc
 import read_mythen as my3
+import trimconfig
 from trimrun import TrimRun, StepError, STEPS, SCAN_STEPS, NCHAN, scan_values  # noqa: F401
 
 def set_sign(s):
@@ -423,6 +424,57 @@ def ordered(steps):
     if unknown:
         raise KeyError(f"unknown step(s) {unknown}, the steps are {', '.join(STEPS)}")
     return [s for s in STEPS if s in steps]
+
+
+# ---------------------------------------------------- configuration file
+def continue_run(cfg, gain):
+    """The existing run file of a gain mode, with the analysis settings of
+    the configuration. The settings the scans were recorded with must be the
+    ones of the configuration."""
+    path = trimconfig.run_path(cfg, gain)
+    if not path.exists():
+        raise StepError(f"no run file {path}: 'threshold' must be among the steps to start a new run")
+    run=TrimRun(path)
+    old=run.config
+    recorded=dict(exptime=cfg["exptime"], highvoltage=cfg["highvoltage"], vicin=cfg["vicin"],
+                  settings=trimconfig.SETTINGS_NAME[gain["settings"]],
+                  threshold_scan=(gain["minthr"], cfg["maxthr"], cfg["thrstep"]))
+    differ=[f"{key} is {value} in the configuration, the run was taken with {old[key]}"
+            for key, value in recorded.items() if old[key]!=value]
+    if differ:
+        raise StepError(f"{path.name}: " + "; ".join(differ)
+                        + ". Start a new run with 'threshold' among the steps to change this")
+    nmod=run.nmod
+    new=dict(nsigma=float(cfg["nsigma"]), nsigma_vtrim=float(cfg["nsigma_vtrim"]),
+             nph=trimconfig.per_module_nph(cfg, nmod), write_raw=cfg["write_raw"])
+    chanmask=trimconfig.chanmask_lists(cfg, nmod)
+    changed={key: (old[key], value) for key, value in new.items() if old[key]!=value}
+    if run.chanmask!=chanmask:
+        changed["chanmask"]=("...", "...")
+        run.set_chanmask(chanmask)
+    run.set_config(**new)
+    for key, (was, now) in changed.items():
+        print(f"NOTE {key} changed" + ("" if key=="chanmask" else f" from {was} to {now}")
+              + ": it takes effect in the steps that are analysed again")
+    return run
+
+
+def analyze_config(cfg, gain):
+    """Run the steps of the configuration ``cfg`` for one of its gain modes
+    on the existing run file, without detector. Returns the TrimRun and the
+    scan viewers of the figures."""
+    run = continue_run(cfg, gain)
+    print("analysing", run.path, "steps", cfg["steps"])
+    run.set_source(cfg.get("source", ""), cfg.get("source_file", ""))
+    viewers = []
+    try:
+        for step in cfg["steps"]:
+            analyze_step(run, step, force=cfg["force"])
+            if cfg["plot"]:
+                viewers.extend(plot_step(run, step))
+    finally:
+        print(run.summary())
+    return run, viewers
 
 
 # ------------------------------------------------------------------ plots
