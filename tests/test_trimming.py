@@ -141,7 +141,9 @@ def test_find_target_threshold_returns_inflection_points():
     thr0, counts, fit = quiet(trimming.find_target_threshold, ref["data"], 1400, 900, 3000, 1500, [3], 3, None)
     flex = fit["flex"]
     assert fit.dtype == trimming.fsc.FIT_DTYPE
-    assert flex.shape == (1280,) and flex[3] == 0 and (flex[ref["flex"] > 0] > 0).sum() >= 1245
+    # of the 1246 channels the lmfit version fitted, channel 3 is masked and
+    # channel 523 does not hold a fit with the free baseline
+    assert flex.shape == (1280,) and flex[3] == 0 and (flex[ref["flex"] > 0] > 0).sum() >= 1244
     assert (fit["hi"][flex > 0] == 1400).all() and (fit["lo"][flex > 0] >= 900).all()
     assert 1200 < thr0 < 1300
     assert len(quiet(trimming.find_target_threshold_pool, [ref["data"], 1400, 900, 3000, 1500, 3, None, []])) == 2

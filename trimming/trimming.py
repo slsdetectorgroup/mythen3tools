@@ -1,3 +1,20 @@
+"""Detector side of the trimming: record the scans and drive the steps.
+
+The trimming is five steps (see trimrun for the file they share):
+
+    threshold   threshold scan with trimbits 0 -> target threshold and counts
+    vtrim       vtrim scan with trimbits 63    -> vtrim per module
+    trimbits    trimbit scan                   -> trimbit per channel
+    trimfile    write the trimbit files and load them
+    verify      threshold scan with the trimbits loaded
+
+``trim`` runs all of them, as before. ``run_steps`` runs any of them again on
+an existing run file; each step configures the detector from the run file, so
+it does not depend on what ran before in the same process. The scans are
+stored in the run file, the receiver writes no raw files unless the
+configuration says ``write_raw``. The analysis of the scans is in
+trimanalysis and needs no detector.
+"""
 from slsdet import Mythen3,scanParameters, dacIndex
 #from slsdet.lookup import view, find
 from patterntools.zmqreceiver import ZmqReceiver
@@ -11,193 +28,13 @@ import sys
 import read_mythen as my3
 import time
 from steptimer import timer
+from pathlib import Path
+from slsdet import detectorSettings
+from trimrun import TrimRun, StepError, STEPS, SCAN_STEPS, scan_values
+from trimanalysis import *
+import trimanalysis
+import trimconfig
 
-def set_sign(s):
-    fsc.sign=s
-    return fsc.sign
-
-def get_sign():
-    return fsc.sign
-
-
-
-
-def per_module_nph(nph, nmod):
-    """Expected plateau counts as a list with one entry per module.
-
-    None selects the automatic noise cut of fit_scurve for every module, a
-    single number is used for all modules, and a list must have one entry
-    per module; an entry may be None to use the automatic cut for that
-    module only. A list of the wrong length is an error, raised here so
-    that it shows up before any scan is taken."""
-    if nph is None or np.isscalar(nph):
-        return [nph] * nmod
-    nph = list(nph)
-    if len(nph) != nmod:
-        raise ValueError(f"nph has {len(nph)} entries for {nmod} modules;"
-                         " give one per module, a single number, or None for the automatic noise cut")
-    return nph
-
-
-def find_target_threshold(data, smin, smax, initNPh, initFlex, chanmask, nSigma=5, outFname=None):
-    """Fit the S-curves of one module and return the target threshold, the
-    target counts per channel and the fit records. ``initNPh`` is the
-    expected plateau; None takes the noise cut from the data."""
-
-    if (data.shape[0]>1):
-        sstep=(smax-smin)/(data.shape[0]-1)
-    else:
-        return 0,0,0,0
-
-    thresholds = np.arange(smin, smax+sstep, sstep)
-
-    #plt.contourf(np.arange(0,data.shape[1]), thresholds, data, 100, cmap=plt.cm.jet)
-    #plt.show()
-
-    fsc.init_params(initFlex,initNPh)
-    print('**badchans',chanmask)
-    fit=fsc.fit_all_records(thresholds,data,chanmask)
-    flex,noise,ampl,cs,counts=fit["flex"],fit["noise"],fit["ampl"],fit["cs"],fit["counts"].copy()
-    print("saving results to",outFname)
-    if outFname!=None:
-        fsc.save_scurve_fit_file(outFname,flex,noise,ampl,cs,counts)
-    print("done")
-    thr0=0
-    print(chanmask)
-    for ich in chanmask:
-        flex[ich]=0
-        counts[ich]=0
-
-
-    vv=flex[np.where(flex>0)]
-    a=nSigma
-    #if a==0:
-    #    a=3
-
-    #a=3
-    #print("plotting")
-    #fig, ax = plt.subplots()
-    #ax.plot(flex)
-    #ax.plot(ampl)
-    #fig.show()
-    #print("done")
-    if len(vv)>0:
-        #meanf=np.median(vv)
-        #sigmaf=np.sqrt(np.var(vv))
-        #print("Max ",max(vv),"Min ",min(vv))
-        #if sigmaf>50:
-        #    sigmaf=50
-        #vv=flex[(flex > meanf-a*sigmaf) & (flex < meanf+a*sigmaf)]
-        if len(vv):
-            sigmaf=np.sqrt(np.var(vv))
-            meanf=np.median(vv)
-            print("Max ",max(vv),"Min ",min(vv))
-        thr0=meanf+nSigma*sigmaf
-        print("MEAN",meanf,"RMS",sigmaf)
-        thr0=min(thr0,max(vv))
-    else:
-        print("no channel has been fitted properly!")
-        
-    if thr0>2500:
-        thr0=2500
-    if len(counts[counts==0])>0:
-        counts[counts==0]=np.median(counts[counts>0])
-    print("done with fitting function")
-    return thr0,counts,fit
-
-
-def find_target_threshold_pool(arg):
-    data=arg[0] 
-    smin=arg[1] 
-    smax=arg[2] 
-    initNPh=arg[3] 
-    initFlex=arg[4] 
-    nSigma=arg[5] 
-    outFname=arg[6]
-    chanmask=arg[7]
-    thr0, counts, fit = find_target_threshold(data, smin, smax, initNPh, initFlex, chanmask, nSigma, outFname)
-    return thr0, counts
-
-def find_target_vtrim(data, smin, smax, counts,chanmask, nSigma=5):
-    if (data.shape[0]>1):
-        sstep=(smax-smin)/(data.shape[0]-1)
-    else:
-        sstep=1
-        print("NO SCAN!")
-    vtrim = np.arange(smin, smax+sstep, sstep)[:data.shape[0]]
-    inds=np.arange(0, vtrim.shape[0])
-    if sstep>0 and get_sign():
-        inds=np.flip(inds,0)
-    if sstep<0 and get_sign()==False:
-        inds=np.flip(inds,0)
-    # Walk the scan from the baseline end and take the first vtrim where the
-    # counts exceed the channel's target; the last visited vtrim if never.
-    exceed = data[inds] > np.asarray(counts)[None, :]
-    first = np.where(exceed.any(axis=0), exceed.argmax(axis=0), len(inds) - 1)
-    flex = vtrim[inds][first].astype(np.float64)
-
-
-    #print("flex\n",flex)
-    #print("counts\n",counts)
-    #vtrim0=600
-    if get_sign():
-        vtrim0=800
-    else:
-        vtrim0=1500
-
-    for ich in chanmask:
-        counts[ich]=0
-
-    vv=flex[np.where(counts>0)]
-    a=nSigma
-    if a==0:
-        a=3
-
-    #a=2
-
-    if len(vv)>0:
-        meanf=np.median(vv)
-        sigmaf=np.sqrt(np.var(vv))
-        print("Median vtrim ",meanf," Sigma vtrim ",sigmaf)
-        vtrim0=meanf-nSigma*sigmaf
-    else:
-        print("all counts are 0!")
-    try:
-        vtrim0=max(vtrim0,min(vv))
-    except:
-        print('bad vtrim!')
-
-    if len(counts[counts==0])>0:
-        counts[counts==0]=np.median(counts[counts>0])
-
-    #if vtrim0<600:
-    #    vtrim0=600   
-    #if vtrim0<600:
-    #    vtrim0=600     
-    return vtrim0
-
-def find_trimbits(data, counts, smin=0, smax=63):
-    print(data.shape,smin,smax)
-    if data.shape[0] <= 1:
-        raise ValueError("trimbit scan needs more than one step")
-    sstep=(smax-smin)/(data.shape[0]-1)
-
-    trims = np.arange(smin, smax+sstep, sstep)[:data.shape[0]]
-
-    inds=np.arange(0, trims.shape[0])
-    if get_sign()==False:
-        inds=np.flip(inds,0)
-
-    # First trimbit (in walk order) where the counts exceed target - sqrt(target)
-    # and the point at the next array index does too (the last index needs no
-    # neighbour); the last visited trimbit if no point qualifies.
-    target = np.asarray(counts) - np.sqrt(np.asarray(counts))
-    above = data > target[None, :]
-    above_next = np.vstack([above[1:], np.ones((1, above.shape[1]), dtype=bool)])
-    ok = (above & above_next)[inds]
-    first = np.where(ok.any(axis=0), ok.argmax(axis=0), len(inds) - 1)
-    tb = trims[inds][first].astype(np.int32)
-    return np.clip(tb, 0, 63)
 
 def search_trimbits(d,rx,counts,verbose=1):
     nmod=d.nmod
@@ -290,461 +127,299 @@ def search_trimbits(d,rx,counts,verbose=1):
     return trimbits
 
 
-def trim_f(d,rx,minthr, maxthr, thrstep, nph, chanmask, nsigma=5, verbose=1):
-    
-    counters=d.counters
-    nmod=len(d.hostname)
-    nph=per_module_nph(nph, nmod)
-    #sp=scanParameters()
+###########################################################
+# Run file and detector configuration
+###########################################################
 
-    fn=d.fname
-    ind=d.findex
-    
+_viewers = []   # scan viewers of the steps, kept alive so that they stay interactive
+
+
+def _one(value):
+    """Value of a detector property that is the same for all modules."""
+    try:
+        return value[0]
+    except (TypeError, IndexError):
+        return value
+
+
+def _counter_dac(ic):
+    return (dacIndex.VTH1, dacIndex.VTH2, dacIndex.VTH3)[ic]
+
+
+def _set_vth(d, ic, vth):
+    """All thresholds parked at 2800, the one of counter ic at vth (per module)."""
+    d.dacs.vth1=2800
+    d.dacs.vth2=2800
+    d.dacs.vth3=2800
+    dac=(d.dacs.vth1, d.dacs.vth2, d.dacs.vth3)[ic]
+    for imod in range(len(vth)):
+        dac[imod]=int(vth[imod])
+
+
+def new_run(d, ff, minthr, maxthr, thrstep, nph, nsigma, chanmask, path=None, counter=0, write_raw=False,
+            **extra):
+    """Start the run file of a trimming with the detector as it is set up now
+    (gain, settings, exposure time, high voltage, vicin). The file is
+    <d.fpath>/<ff>_<d.findex>.h5 unless ``path`` is given; an existing file
+    is replaced. ``extra`` are further configuration values, see
+    trimrun.DEFAULT_CONFIG."""
+    serials=d.getModuleId()
+    nmod=len(d.hostname)
+    nph=per_module_nph(nph, nmod)      # fails here, before any scan, if the list is too short
+    settings=_one(d.settings)
+    config=dict(name=ff, findex=int(d.findex), counter=counter,
+                gaincaps=int(d.getGainCaps()[0]), settings=str(getattr(settings, "name", settings)).split(".")[-1],
+                exptime=float(d.exptime), highvoltage=int(_one(d.highvoltage)), vicin=int(d.dacs.vicin[0]),
+                dr=int(d.dr),
+                threshold_scan=(minthr, maxthr, thrstep), nsigma=nsigma, nph=nph,
+                sign=bool(get_sign()), write_raw=write_raw, **extra)
+    if path is None:
+        path=Path(str(d.fpath))/f"{ff}_{int(d.findex)}.h5"
+    run=TrimRun.create(path, config, serials, chanmask, d.dacs.to_array(), overwrite=True)
+    print("Trimming run file", run.path)
+    return run
+
+
+def apply_config(d, cfg):
+    """Set up the detector as the run file says. Every step starts with
+    this and then sets its own trimbits, vtrim and thresholds."""
     d.rx_zmqstream=1
     d.rx_zmqfreq=1
-
-    ###########################################################
-    # Threshold scan with trimbits=0 to find target threshold
-    ###########################################################
-    #sp.enable=1
-    #sp.startOffset=minthr
-    #sp.stopOffset=maxthr
-    #sp.stepSize=thrstep
-    #sp.dacSettleTime_ns = int(50e6)
-    
-    threshold=np.arange(minthr, maxthr+thrstep,thrstep)
-    d.trimval=0
-    d.dacs.vtrim=2800
-    
-    ncol=1280
-
-    nrow = len(threshold)
-    vth= np.zeros((len(counters),nmod), dtype = np.int32)
-    counts= np.zeros((3,nmod,1280), dtype = np.int32)
-    fit_before = np.zeros((3,nmod,1280), dtype=fsc.FIT_DTYPE)   # S-curve fit per channel, zero if not fitted
-    data_thr = np.zeros((3,nmod,nrow,ncol), dtype =  to_dtype(d.dr))
-    #ii=0
-    outfname=None
-    ff=1500
-    dac=dacIndex.VTH1
-    for ic in [0]:#counters:
-        d.findex=ind
-        d.fname=fn+'_TB0_c'+str(ic)
-        d.counters=[ic]
-        d.dacs.vth1=2800
-        d.dacs.vth2=2800
-        d.dacs.vth3=2800    
-        if ic==0:
-            dac=dacIndex.VTH1
-        elif ic==1:
-            dac=dacIndex.VTH2
-        elif ic==2:
-            dac=dacIndex.VTH3
-        print("*** Threshold scan counter",ic)
-        with timer.step(f"threshold scan c{ic}"):
-            data_thr[ic]= scan(d,rx,dac, minthr, maxthr, thrstep)
-        with timer.step(f"plot threshold scan c{ic}"):
-            viewer=psc.plot_thrscan(np.concatenate(data_thr[ic],axis=1), minthr, maxthr, thrstep)
-        
-        # The fit takes ~50 ms per module with aare, so the modules are
-        # fitted one after the other in this process (no worker pool).
-        print("*** Fitting counter",ic)
-        with timer.step(f"threshold fit c{ic}"):
-            for imod in range(nmod):
-                if ic>0:
-                    ff=vth[0,imod]
-                if verbose==1:
-                    outfname=str(d.fpath)+'/thrdisp_'+fn+'_TB0_c'+str(ic)+'_d'+str(imod)+'_'+str(ind)+'.dat'
-                print('**badchans',chanmask[imod])
-                vth[ic,imod],counts[ic,imod],fit_before[ic,imod]=find_target_threshold(data_thr[ic,imod], minthr, maxthr, nph[imod], ff, chanmask[imod], nsigma, outfname)
-                print ("MODULE",imod,"COUNTER",ic,"THRESHOLD",vth[ic,imod]);
-            viewer.set_fit(np.concatenate(fit_before[ic]), fsc.evaluate)
-                   
-        
-        fig, ax = plt.subplots()
-        ax.plot(np.concatenate(counts[ic]))
-        fig.show()
-    for ic in range(1,3):
-        for imod in range(nmod):
-            vth[ic,imod]= vth[0,imod]
-            counts[ic,imod]=counts[0,imod]
-        
-
-    ###########################################################
-    # Vtrim scan with trimbits=63 to find target vtrim
-    ###########################################################
+    d.fwrite=1 if cfg["write_raw"] else 0
+    d.exptime=cfg["exptime"]
+    d.highvoltage=cfg["highvoltage"]
+    d.dacs.vicin=cfg["vicin"]
+    d.setGainCaps(int(cfg["gaincaps"]))
+    d.settings=getattr(detectorSettings, cfg["settings"])
 
 
-    vtrimMin=0
-    #vtrimMin=600
-    vtrimMax=2800
-    vtrimStep=20
+def _scan(d, rx, run, tag, dac, rng):
+    """One scan over the (start, stop, step) range: values, counts, valid."""
+    cfg=run.config
+    if cfg["write_raw"]:
+        d.findex=cfg["findex"]
+        d.fname=f"{cfg['name']}_{tag}_c{cfg['counter']}"
+    start, stop, step=(int(v) for v in rng)
+    data, valid=scan(d, rx, dac, start, stop, step, return_valid=True)
+    return scan_values(start, stop, step), data, valid
 
-    dac=dacIndex.VTRIM
-    vtrims=np.arange(vtrimMin, vtrimMax+vtrimStep,vtrimStep)
-
-    d.trimval=63
-
-    nrow = len(vtrims)
-    vtrim= np.zeros((3,nmod), dtype = np.int32)
-    data_vtrim = np.zeros((3,nmod,nrow,ncol), dtype =  to_dtype(d.dr))
-    #ii=0
-    outfname=None
-    #######################
-    # To speed up the process, I find Vtrim only for counter 0 assuming that the others are similar
-    ######################
-
-    for ic in [0]: #counters:
-
-        d.findex=ind
-        d.fname=fn+'_TB63_c'+str(ic)
-
-        d.counters=[ic]
-
-        ncol=1280
-
-        d.dacs.vth1=2800
-        d.dacs.vth2=2800
-        d.dacs.vth3=2800
-        
-        if ic==0:
-            print("counter",ic)
-            print(vth[ic])
-            for imod in range(nmod):
-                d.dacs.vth1[imod]=vth[ic,imod]
-            print(d.dacs.vth1)
-        elif ic==1:
-            print("counter",ic)
-            print(vth[ic])
-            for imod in range(nmod):
-                d.dacs.vth2[imod]=vth[ic,imod]
-            print(d.dacs.vth2)
-        elif ic==2:
-            print("counter",ic)
-            print(vth[ic])
-            for imod in range(nmod):
-                d.dacs.vth3[imod]=vth[ic,imod]
-            print(d.dacs.vth3)
-        
-        
-        
-        nodata=1
-        Vtrim= np.zeros(nmod, dtype = np.int32)
-        if verbose==1:
-            outfname=str(d.fpath)+'/vtrimdisp_'+fn+'_TB63_c'+str(ic)+'_'+str(ind)+'.dat'
-
-        #results = [pool.apply(find_target_threshold, args=(data_thr[ic,imod], minthr, maxthr, nph, ff, nsigma, outfname,)) for imod in range(nmod)]
-        print("*** Vtrim scan counter",ic)
-        with timer.step(f"vtrim scan c{ic}"):
-            data_vtrim[ic]= scan(d,rx,dac,  vtrimMin, vtrimMax,vtrimStep)
-        with timer.step(f"plot vtrim scan c{ic}"):
-            psc.plot_thrscan(np.concatenate(data_vtrim[ic],axis=1), vtrimMin, vtrimMax, vtrimStep)
-        with timer.step(f"vtrim fit c{ic}"):
-            for imod in range(nmod):
-                print("*** Finding Vtrim module",imod,"counter",ic)
-                vtrim[ic,imod]=find_target_vtrim(data_vtrim[ic,imod], vtrimMin, vtrimMax, counts[ic,imod],chanmask[imod],3)
-                print("MODULE",imod,"VTRIM",ic,"IS",vtrim[ic,imod])
-
-    for imod in range(nmod):
-        aa=np.where(vtrim[:,imod]>0)
-        Vtrim[imod]=vtrim[0,imod] #np.mean(vtrim[aa,imod])
-        print("MODULE",imod,"AVERAGE VTRIM","IS",Vtrim[imod])
-
-    """
-        
-    for imod in range(nmod):
-        Vtrim[imod]=600
-
-    
-    """
-
-    ###########################################################
-    # Trimbit scan  to find target trimbits
-    ###########################################################
-
-    for imod in range(nmod):
-        d.dacs.vtrim[imod]=int(Vtrim[imod])
-
-    tbMin=0
-    tbMax=63
-    tbStep=1
-
-    dac=dacIndex.TRIMBIT_SCAN
-    
-    trims=np.arange(tbMin, tbMax+tbStep,tbStep)
-
-    nrow = len(trims)
-    trimbits= np.zeros((3*1280,nmod), dtype = np.int32)
-    data_trim = np.zeros((3,nmod,nrow,ncol), dtype =  to_dtype(d.dr))
-    outfname=None
-    for ic in [0]: #counters:
-
-        d.findex=ind
-        d.fname=fn+'_TBscan_c'+str(ic)
-
-        d.counters=[ic]
-
-        ncol=1280
-
-        d.dacs.vth1=2800
-        d.dacs.vth2=2800
-        d.dacs.vth3=2800
-        
-        if ic==0:
-            for imod in range(nmod):
-                d.dacs.vth1[imod]=vth[ic,imod]
-        elif ic==1:
-            for imod in range(nmod):
-                d.dacs.vth2[imod]=vth[ic,imod]
-        elif ic==2:
-            for imod in range(nmod):
-                d.dacs.vth3[imod]=vth[ic,imod]
-
-        if verbose==1:
-            outfname=str(d.fpath)+'/trimdisp_'+fn+'_TB63_c'+str(ic)+'_'+str(ind)+'.dat'
-        print("*** Trimbit scan counter",ic)
-        print("vtrim is ",d.dacs.vtrim)
-
-        with timer.step(f"trimbit scan c{ic}"):
-            data_trim[ic]= scan(d,rx,dac, tbMin, tbMax, tbStep)
-        with timer.step(f"plot trimbit scan c{ic}"):
-            psc.plot_thrscan(np.concatenate(data_trim[ic],axis=1), tbMin, tbMax, tbStep)
-        with timer.step(f"trimbit fit c{ic}"):
-            for imod in range(nmod):
-                print("*** Finding trimbits module",imod,"counter",ic)
-                trimbits[ic::3,imod]=find_trimbits(data_trim[ic,imod], counts[ic,imod], tbMin, tbMax)
-                print("MODULE",imod,"MEAN TRIMBITS COUNTER",ic,"IS",np.median(trimbits[ic::3,imod]),"RMS",np.sqrt(np.var(trimbits[ic::3,imod])))
-        
-
-    for ic in range(1,3):
-        for imod in range(nmod):
-            trimbits[ic::3,imod]=trimbits[0::3,imod]
-        
-    print(Vtrim)
-    return vth,Vtrim,trimbits,fit_before
-        
-
-    ###########################################################
-    # Test trimming
-    ###########################################################
-
-def test_trimming(d,rx,minthr, maxthr, thrstep, nph, chanmask, verbose=1):
-    
-    counters=d.counters
-    nmod=len(d.hostname)
-    nph=per_module_nph(nph, nmod)
-    fn=d.fname
-    ind=d.findex
-
-    d.rx_zmqstream=1
-    d.rx_zmqfreq=1
 
 ###########################################################
 # Threshold scan with trimbits=0 to find target threshold
 ###########################################################
 
-    
-    threshold=np.arange(minthr, maxthr+thrstep,thrstep)
+def acquire_threshold(d, rx, run):
+    cfg=run.config
+    ic=cfg["counter"]
+    apply_config(d, cfg)
+    d.trimval=0
+    d.dacs.vtrim=2800
+    d.counters=[ic]
+    _set_vth(d, ic, [])
+    print("*** Threshold scan counter",ic)
+    with timer.step("threshold scan"):
+        values, data, valid=_scan(d, rx, run, "TB0", _counter_dac(ic), cfg["threshold_scan"])
+    run.write_scan("threshold", values, data, valid)
 
-    
-    ncol=1280
 
-    nrow = len(threshold)
-    vth= np.zeros((len(counters),nmod), dtype = np.int32)
-    counts= np.zeros((3,nmod,ncol), dtype = np.int32)
-    fit_after = np.zeros((3,nmod,ncol), dtype=fsc.FIT_DTYPE)   # S-curve fit per channel after trimming
-    data_thr = np.zeros((3,nmod,nrow,ncol), dtype =  to_dtype(d.dr))
-    #ii=0
-    outfname=None
+###########################################################
+# Vtrim scan with trimbits=63 to find target vtrim
+###########################################################
 
-    ff=1500
-    for ic in [0]:#counters:
-        d.findex=ind
-        d.fname=fn+'_trimmed_c'+str(ic)
-        d.counters=[ic]
-        d.dacs.vth1=2800
-        d.dacs.vth2=2800
-        d.dacs.vth3=2800     
-        if ic==0:
-            dac=dacIndex.VTH1
-        elif ic==1:
-            dac=dacIndex.VTH2
-        elif ic==2:
-            dac=dacIndex.VTH3
-        if verbose==1:
-            outfname=str(d.fpath)+'/thrdisp_'+fn+'_trimmed_c'+str(ic)+'_'+str(ind)+'.dat'
-        with timer.step(f"test scan c{ic}"):
-            data_thr[ic]= scan(d,rx,dac, minthr, maxthr, thrstep)
-        print("*** Fitting trimmed scan counter",ic)
-        with timer.step(f"test fit c{ic}"):
-            for imod in range(nmod):
-                if verbose==1:
-                    outfname=str(d.fpath)+'/thrdisp_'+fn+'_trimmed_c'+str(ic)+'_d'+str(imod)+'_'+str(ind)+'.dat'
-                vth[ic,imod],counts[ic,imod],fit_after[ic,imod]=find_target_threshold(data_thr[ic,imod], minthr, maxthr, nph[imod], ff, chanmask[imod], 0, outfname)
-                fitted=fit_after[ic,imod]["flex"][fit_after[ic,imod]["flex"]>0]
-                print("MODULE",imod,"COUNTER",ic,"TRIMMED THRESHOLD median",np.median(fitted) if len(fitted) else 0,"RMS",np.std(fitted) if len(fitted) else 0)
-        """       
-        flex,noise,ampl,cs,cc=fsc.fit_all(threshold,data_thr[ic])
+def acquire_vtrim(d, rx, run):
+    run.require("threshold", "vth")
+    cfg=run.config
+    ic=cfg["counter"]
+    vth=run.read("threshold", "vth")
+    apply_config(d, cfg)
+    d.trimval=63
+    d.counters=[ic]
+    _set_vth(d, ic, vth)
+    print("*** Vtrim scan counter",ic,"thresholds",vth)
+    with timer.step("vtrim scan"):
+        values, data, valid=_scan(d, rx, run, "TB63", dacIndex.VTRIM, cfg["vtrim_scan"])
+    run.write_scan("vtrim", values, data, valid, vth=vth)
 
-        if outfname!=None:
-            fsc.save_scurve_fit_file(outfname,flex,noise,ampl,cs,counts)
-    print("THRESHOLD",ic,"MEAN",np.mean(flex[flex>0]),"RMS",np.sqrt(np.var(flex[flex>0]))," MEAN COUNTS",np.mean(cc))
-        """
 
-        """
-        nsigma=0  
-        pool = mp.Pool(processes=nmod)
-        args=[]
-        for imod in range(nmod):
-            #if len(nph)==1:
-            #    nph1=nph
-            #else:
-            #    nph1=nph[imod]
-            arg=[]
-            arg.append(data_thr[ic,imod])
-            arg.append(minthr)
-            arg.append(maxthr)
-            arg.append(nph[imod])
-            arg.append(ff) 
-            arg.append(nsigma) 
-            if verbose==1:
-                outfname=str(d.fpath)+'/thrdisp_'+fn+'_trimmed_c'+str(ic)+'_d'+str(imod)+'_'+str(ind)+'.dat'
-            arg.append(outfname)
-            arg.append(chanmask[imod])
-            args.append(arg)
-        #pool = mp.Pool(processes=nmod)
-        #results = [pool.apply(find_target_threshold, args=(data_thr[ic,imod], minthr, maxthr, nph, ff, nsigma, outfname,)) for imod in range(nmod)]
-        print("*** Fitting counter",ic)
-        results = pool.map(find_target_threshold_pool, args)
-        #print(results)
-        for imod in range(nmod):
-            vth[ic,imod],counts[ic,imod]=results[imod]
-            print ("MODULE",imod,"COUNTER",ic,"THRESHOLD",vth[ic,imod]);
+###########################################################
+# Trimbit scan to find target trimbits
+###########################################################
 
-        
-    for ic in range(1,3):
-        for imod in range(nmod):
-            vth[ic,imod]= vth[0,imod]
-            counts[ic,imod]=counts[0,imod]
+def acquire_trimbits(d, rx, run):
+    run.require("threshold", "vth")
+    run.require("vtrim", "vtrim")
+    cfg=run.config
+    ic=cfg["counter"]
+    vth=run.read("threshold", "vth")
+    vtrim=run.read("vtrim", "vtrim")
+    apply_config(d, cfg)
+    d.counters=[ic]
+    _set_vth(d, ic, vth)
+    for imod in range(len(vtrim)):
+        d.dacs.vtrim[imod]=int(vtrim[imod])
+    print("*** Trimbit scan counter",ic,"vtrim",vtrim)
+    with timer.step("trimbit scan"):
+        values, data, valid=_scan(d, rx, run, "TBscan", dacIndex.TRIMBIT_SCAN, cfg["trimbit_scan"])
+    run.write_scan("trimbits", values, data, valid, vth=vth, vtrim=vtrim)
 
-        #for imod in range(nmod):
-         #   vth[ic,imod],counts[ic,imod]=find_target_threshold(data_thr[ic,imod], minthr, maxthr, nph, ff, nsigma, outfname)
-    """
 
-    return data_thr,vth,fit_after
-        
+###########################################################
+# Trimbit files
+###########################################################
 
-        
-        
-
-def trim(ff, d,rx,minthr, maxthr, thrstep,nph, nsigma, chanmask, verbose=1):
-    
-    sn=d.getModuleId()
-    #sn=d.getSerialNumber()
-    print(sn)
-
-    
-
-    nmod=len(d.hostname)
-    nph=per_module_nph(nph, nmod)      # None: noise cut from the data; fails here, before any scan, if the list is too short
-
-    print("starting trimming", d.settings, minthr, maxthr, thrstep)
-    timer.reset()
-    start = time.time()
-    vth,vtrim,trimbits,fit_before=trim_f(d,rx,minthr, maxthr, thrstep,nph, chanmask, nsigma, verbose)
-
-    end = time.time()
+def write_and_load_trim_files(d, run):
+    """Set the target thresholds (the same for the three counters) and vtrim,
+    write the trimbit files with the dacs of the detector and load them."""
+    run.require("threshold", "vth")
+    run.require("vtrim", "vtrim")
+    run.require("trimbits", "trimbits")
+    vth=run.read("threshold", "vth")
+    vtrim=run.read("vtrim", "vtrim")
+    apply_config(d, run.config)
     d.counters=[0,1,2]
     print("*** AFTER TRIMMING ***")
-    for imod in range(nmod):
-        d.dacs.vth1[imod]=vth[0,imod]
-        d.dacs.vth2[imod]=vth[1,imod]
-        d.dacs.vth3[imod]=vth[2,imod]
-        d.dacs.vtrim[imod]=vtrim[imod]
-        print("MODULE", imod, "THRESHOLDS ARE",vth[:,imod])
-        print("VTRIM IS",vtrim[imod])
-
-    print('Trimming required:',end - start,'seconds')
-    dacs= d.dacs.to_array()
-
-    gain=d.getGainCaps()[0]
-
-    #print("DACS BEFORE:",dacs)
-    #print("TBs:",trimbits)
+    for imod in range(len(vth)):
+        d.dacs.vth1[imod]=int(vth[imod])
+        d.dacs.vth2[imod]=int(vth[imod])
+        d.dacs.vth3[imod]=int(vth[imod])
+        d.dacs.vtrim[imod]=int(vtrim[imod])
+        print("MODULE", imod, "THRESHOLD IS",vth[imod],"VTRIM IS",vtrim[imod])
     with timer.step("write trimbit files"):
-        for imod in range(nmod):
-            fname=str(d.fpath)+'/'+ff+'_'+str(d.findex)+'.sn'+str(sn[imod]).zfill(4)
-            my3.write_my3_trimbits_new(fname,np.int32(gain),np.int32(dacs[:,imod]),np.int32(trimbits[:,imod]))
-            #my3.write_my3_trimbits(fname,np.int32(dacs[:,imod]),np.int32(trimbits[:,imod]))
-            print('Wrote to trimbit file',fname)
-
-    fname=str(d.fpath)+'/'+ff+'_'+str(d.findex)
-    d.trimbits=fname
-    print(chanmask)
-    tdata,vth,fit_after=test_trimming(d,rx,minthr+100, maxthr+100, thrstep,nph,  chanmask, verbose)
- 
-    end = time.time()
-    print('Including testing:',end - start,'seconds')
+        base=write_trim_files(run, dacs=d.dacs.to_array(), gaincaps=d.getGainCaps()[0])
+    d.trimbits=base
+    return base
 
 
+###########################################################
+# Test trimming
+###########################################################
 
+def acquire_verify(d, rx, run):
+    for step, name in (("threshold", "vth"), ("vtrim", "vtrim"), ("trimbits", "trimbits")):
+        run.require(step, name)
+    run.require("trimfile", "files")
+    cfg=run.config
+    ic=cfg["counter"]
+    base=trim_file_base(run)
+    apply_config(d, cfg)
+    d.trimbits=base
+    d.counters=[ic]
+    _set_vth(d, ic, [])
+    start, stop, step=cfg["threshold_scan"]
+    off=cfg["verify_offset"]
+    print("*** Threshold scan with the trimbits loaded, counter",ic)
+    with timer.step("test scan"):
+        values, data, valid=_scan(d, rx, run, "trimmed", _counter_dac(ic), (start+off, stop+off, step))
+    run.write_scan("verify", values, data, valid, vth=run.read("threshold", "vth"),
+                   vtrim=run.read("vtrim", "vtrim"), trimbits=run.read("trimfile", "trimbits"))
+    # the scan leaves the thresholds at its last value: back to the trimmed state
     d.counters=[0,1,2]
-    """
-    print("*** AFTER CALIBRATION ***")
-    for imod in range(nmod):
-        d.dacs.vth1[imod]=vth[0,imod]
-        d.dacs.vth2[imod]=vth[1,imod]
-        d.dacs.vth3[imod]=vth[2,imod]
-        d.dacs.vtrim[imod]=vtrim[imod]
-        print("MODULE",imod,"THRESHOLDS ARE",vth[:,imod])
-        print("VTRIM IS",vtrim[imod])
-
-        dacs= d.dacs.to_array()
-
-        #a=d.getSerialNumber()
-        gain=d.getGainCaps()
-
-        #for imod in range(nmod):
-        fname=str(d.fpath)+'/'+ff+'_recal_'+str(d.findex)+'.sn'+str(sn[imod]).zfill(4)
-        my3.write_my3_trimbits_new(fname,np.int32(gain),np.int32(dacs[:,imod]),np.int32(trimbits[:,imod]))
-        print('Wrote to trimbit file',fname)
-        
-    """
-    fname=str(d.fpath)+'/'+ff+'_'+str(d.findex)
-    d.trimbits=fname
-
-    for ic in range(1):#range(0,3):
-        data=tdata[ic]
-        sstep=(maxthr-minthr)/(data.shape[1]-1)
-        #print(data.shape,np.concatenate(data,axis=1).shape,np.arange(minthr,maxthr+sstep,sstep).shape )
-        with timer.step(f"plot test scan c{ic}"):
-            viewer=psc.plot_thrscan(np.concatenate(data,axis=1), minthr+100, maxthr+100, sstep)
-            viewer.set_fit(np.concatenate(fit_after[ic]), fsc.evaluate)
+    d.trimbits=base
 
 
-    fig, ax = plt.subplots()
-    ax.plot(np.concatenate(trimbits))
-    fig.show()
+ACQUIRE={"threshold": acquire_threshold, "vtrim": acquire_vtrim, "trimbits": acquire_trimbits,
+         "verify": acquire_verify}
 
-    fig1, ax1 = plt.subplots()
-    for imod in range(nmod):
-        for ic in range(3):
-            psc.plot_histogram(ax1, psc.histogram(trimbits[ic::3,imod], 0, 64, 1), color=f"C{ic}",
-                               label=f"module {imod} counter {ic}")
-    ax1.set_xlabel("Trimbit")
-    ax1.set_ylabel("Channels")
-    ax1.legend()
-    fig1.show()
 
-    # threshold dispersion before and after trimming, counter 0, all modules
-    fig2, ax2 = psc.plot_threshold_dispersion(fit_before[0]["flex"], fit_after[0]["flex"])
-    fig2.show()
-    for label, fl in (("before", fit_before[0]["flex"]), ("after", fit_after[0]["flex"])):
-        v = fl[fl > 0]
-        if len(v):
-            print("THRESHOLD DISPERSION", label, "trimming: median", np.median(v), "RMS", np.std(v), "channels", len(v))
+###########################################################
+# Steps
+###########################################################
+
+def run_step(d, rx, run, step, analyze_only=False, plot=True, force=False):
+    """Run one step on the run file: record its scan (unless analyze_only)
+    and compute its results. The trimfile step writes the trimbit files and,
+    with a detector, loads them."""
+    if step not in STEPS:
+        raise KeyError(f"unknown step '{step}', the steps are {', '.join(STEPS)}")
+    if step=="trimfile":
+        if analyze_only:
+            analyze_step(run, step, force=force)
+        else:
+            write_and_load_trim_files(d, run)
+    else:
+        if not analyze_only:
+            ACQUIRE[step](d, rx, run)
+        with timer.step(f"{step} analysis"):
+            analyze_step(run, step, force=force)
+    if plot and step!="trimfile":
+        with timer.step(f"plot {step}"):
+            _viewers.extend(plot_step(run, step))
+
+
+def run_steps(d, rx, run, steps=None, analyze_only=False, plot=True, force=False):
+    """Run ``steps`` (all five by default) in the order of the trimming."""
+    for step in ordered(STEPS if steps is None else steps):
+        run_step(d, rx, run, step, analyze_only=analyze_only, plot=plot, force=force)
+
+
+def trim(ff, d,rx,minthr, maxthr, thrstep,nph, nsigma, chanmask, verbose=1, write_raw=False):
+    """Trim the detector as it is set up now: all five steps.
+
+    Everything is stored in <d.fpath>/<ff>_<d.findex>.h5; any step can be run
+    again later with run_steps or scripts/trimSteps.py. Returns the target
+    thresholds (3 counters, nmod), vtrim (nmod) and the trimbits
+    (3*1280, nmod)."""
+    print("starting trimming", d.settings, minthr, maxthr, thrstep)
+    run=new_run(d, ff, minthr, maxthr, thrstep, nph, nsigma, chanmask, write_raw=write_raw)
+    timer.reset()
+    start = time.time()
+    run_steps(d, rx, run, ("threshold", "vtrim", "trimbits", "trimfile"), plot=bool(verbose))
+    print('Trimming required:',time.time() - start,'seconds')
+    run_steps(d, rx, run, ("verify",), plot=bool(verbose))
+    print('Including testing:',time.time() - start,'seconds')
 
     timer.report("Trimming steps")
-    return vth,vtrim,trimbits
+    print(run.summary())
+    vth=np.repeat(run.read("threshold", "vth")[None,:], 3, axis=0)
+    trimbits=np.repeat(run.read("trimbits", "trimbits"), 3, axis=1).T
+    return vth,run.read("vtrim", "vtrim"),trimbits
 
-        
+
+###########################################################
+# Trimming from a configuration file (trimconfig)
+###########################################################
+
+GAIN_MODES={"defaultGain": setDefaultMode, "highestGain": setHighestGainMode, "lowGain": setLowGainMode,
+            "superHighGain": setSuperHighGainMode, "lowestGain": setLowestGainMode}
+
+
+def trim_config(d, rx, cfg, gain):
+    """Run the steps of the configuration ``cfg`` (trimconfig.load_config)
+    for one of its gain modes; ``d`` and ``rx`` may be None with analyze_only.
+
+    With 'threshold' among the steps (and a detector) the detector is set up
+    from the configuration and a new run file is started. Otherwise the
+    steps are run on the existing run file. Returns the TrimRun."""
+    steps=cfg["steps"]
+    ff=trimconfig.run_name(cfg, gain)
+    if "threshold" in steps and not cfg["analyze_only"]:
+        nmod=len(d.hostname)
+        nph=trimconfig.per_module_nph(cfg, nmod)        # both fail here, before the detector is touched
+        chanmask=trimconfig.chanmask_lists(cfg, nmod)
+        d.exptime=cfg["exptime"]
+        d.findex=cfg["findex"]
+        d.dacs.vicin=cfg["vicin"]
+        d.highvoltage=cfg["highvoltage"]
+        d.stopReceiver()
+        d.rx_zmqstream=1
+        d.rx_zmqfreq=1
+        GAIN_MODES[gain["gain"]](d)
+        d.settings=getattr(detectorSettings, trimconfig.SETTINGS_NAME[gain["settings"]])
+        d.fpath=str(trimconfig.run_folder(cfg, gain))+'/'
+        d.fname=ff
+        d.counters=[0,1,2]
+        print("starting trimming", d.fpath, ff, gain["minthr"], cfg["maxthr"], cfg["thrstep"])
+        run=new_run(d, ff, gain["minthr"], cfg["maxthr"], cfg["thrstep"], nph, cfg["nsigma"], chanmask,
+                    path=trimconfig.run_path(cfg, gain), write_raw=cfg["write_raw"],
+                    nsigma_vtrim=cfg["nsigma_vtrim"])
+    else:
+        run=continue_run(cfg, gain)
+        print("continuing trimming", run.path, "steps", steps)
+    run.set_source(cfg.get("source", ""), cfg.get("source_file", ""))
+    timer.reset()
+    try:
+        run_steps(d, rx, run, steps, analyze_only=cfg["analyze_only"], plot=cfg["plot"], force=cfg["force"])
+    finally:
+        timer.report("Trimming steps")
+        print(run.summary())
+    return run

@@ -1,0 +1,60 @@
+# Configuration of scripts/trimAll.py, see trimming/trimconfig.py.
+#
+#   python scripts/trimAll.py                  (this file)
+#   python scripts/trimAll.py other.toml
+
+energy = 8000            # eV, only used in the file name
+exptime = 0.1            # s
+findex = 103
+# Each gain mode goes to <fpath>/<settings>/<gain>/
+fpath = "/mnt/ssd/mythen"
+highvoltage = 200
+vicin = 1500
+
+# Threshold scan: from minthr of the gain mode down to maxthr
+maxthr = 900
+thrstep = -5
+nsigma = 3               # target threshold: median + nsigma rms
+
+# Expected plateau counts for the noise cut of the S-curve fit. Left out, the
+# cut is taken from the data (fit_scurve.auto_fit_range). To force the old cut
+# give one number, or one entry per module ("auto" entries stay automatic).
+# nph = [3000, 1200, 1200, 1200, 1200, 1200, 1200, 1200]
+# nph = [4000, 4000]
+
+# Steps to run. With "threshold" a new run is started. To run steps again,
+# comment out the ones before them: they are then run on the existing run
+# file <settings>_<gain>_<energy>eV_<highvoltage>V_<exptime>ms_<findex>.h5.
+steps = [
+    "threshold",    # threshold scan with trimbits 0 -> target threshold and counts
+    "vtrim",        # vtrim scan with trimbits 63    -> vtrim per module
+    "trimbits",     # trimbit scan                   -> trimbit per channel
+    "trimfile",     # write the trimbit files and load them
+    "verify",       # threshold scan with the trimbits loaded
+]
+# analyze_only = true    # no detector: compute the results again from the recorded scans
+# force = true           # with analyze_only: use scans taken with other settings, replace trimbit files
+# write_raw = true       # let the receiver write raw files as well
+# plot = false
+
+# Channels left out of the analysis: module number = channels, single or
+# [first, last) ranges. Modules that are not listed have none.
+[chanmask]
+# 0 = [[512, 578], [630, 680], [768, 896], [1152, 1280]]
+# 2 = [[256, 384]]
+
+# One block per gain mode to trim.
+[[gains]]
+gain = "defaultGain"
+settings = "standard"
+minthr = 1400
+
+# [[gains]]
+# gain = "highestGain"
+# settings = "highgain"
+# minthr = 2400
+
+# [[gains]]
+# gain = "lowGain"
+# settings = "standard"
+# minthr = 1800

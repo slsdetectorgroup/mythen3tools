@@ -17,6 +17,14 @@ scans, the threshold dispersion before and after, the noise and the trimbits.
     python scripts/analyze_trimming.py FOLDER --save out --no-show
     python scripts/analyze_trimming.py FOLDER --refit --view
 
+A run taken with the scans stored in HDF5 has a single trimming run file
+instead (see trimming/trimrun.py); give that file in place of the folder:
+
+    python scripts/analyze_trimming.py /path/to/<base>_<index>.h5
+
+It holds the scan ranges and the fits, so --thr, --vtrim and --trimbits are
+not needed and the fits come with baseline and fit range.
+
 The raw files do not store the scanned DAC values, so the scan ranges are
 arguments; the defaults are the ones of ``scripts/trimAll.py`` and ``trim_f``
 (threshold 1400 to 900 in steps of -5, the scan after trimming 100 higher,
@@ -69,8 +77,17 @@ class Scan:
     """Counts of one scan: ``data`` (nmod, nsteps, nchan), ``header``
     (nmod, nsteps) and the scanned values ``x`` (nsteps)."""
 
-    def __init__(self, name, x, header, data, master):
+    def __init__(self, name, x, header, data, master, valid=None):
         self.name, self.x, self.header, self.data, self.master = name, x, header, data, master
+        self.valid = valid          # (nmod, nsteps) frame received; scans of a run file only
+
+    def take(self, modules):
+        """Keep only the modules with these indices."""
+        self.data = self.data[modules]
+        if self.header is not None:
+            self.header = self.header[modules]
+        if self.valid is not None:
+            self.valid = self.valid[modules]
 
     @property
     def nmod(self):
@@ -177,6 +194,36 @@ def read_trimbit_file(fname):
     return gain, raw[:16].astype(int), raw[16:].astype(int).reshape(NCHAN, 3)
 
 
+def read_run_file(path):
+    """Everything of a trimming run file: base name, index, serials, the
+    scans, the fits before and after trimming and the trimbit file contents
+    per module (None where the run has not got that far)."""
+    sys.path.insert(0, str(ROOT / "trimming"))
+    from trimrun import TrimRun
+    run = TrimRun(path)
+    cfg = run.config
+    names = {"thr": "threshold", "vtrim": "vtrim", "trimbit": "trimbits", "trimmed": "verify"}
+    scans = {}
+    for key, step in names.items():
+        if run.has_scan(step):
+            x, data, valid = run.read_scan(step)
+            scans[key] = Scan(key, x.astype(float), None, data.astype(np.int64), {"Dynamic Range": cfg["dr"]}, valid)
+        else:
+            print(f"  no {key} scan in the run file")
+    for step in names.values():
+        if run.status(step) == "stale":
+            print(f"  NOTE the results of step '{step}' are from before an earlier step was run again")
+    fit_before = run.read("threshold", "fit") if run.has("threshold", "fit") else None
+    fit_after = run.read("verify", "fit") if run.has("verify", "fit") else None
+    trim = [None] * run.nmod
+    if run.has("trimfile", "trimbits"):
+        gain = int(run.attrs("trimfile")["gaincaps"])
+        dacs, tb = run.read("trimfile", "dacs"), run.read("trimfile", "trimbits")
+        trim = [(gain, dacs[:, imod].astype(int), np.repeat(tb[imod][:, None], 3, axis=1).astype(int))
+                for imod in range(run.nmod)]
+    return cfg["name"], cfg["findex"], run.serials, scans, fit_before, fit_after, trim
+
+
 # ---------------------------------------------------------------- fitting
 def refit(scan, nph, flex0):
     """Fit every module of a threshold scan with fit_scurve; (nmod, nchan) records."""
@@ -211,6 +258,16 @@ def robust_sigma(v):
 
 def check_scan(scan):
     """One line of integrity checks; returns the number of problems."""
+    if scan.header is None:                     # from a run file: no frame headers, but a valid mask
+        lost = int((~scan.valid).sum())
+        empty = int(((scan.data.max(axis=2) == 0) & scan.valid).sum())
+        repeated = int((scan.data[:, 1:] == scan.data[:, :-1]).all(axis=2).sum())
+        limit = (1 << min(scan.master["Dynamic Range"], 24)) - 1
+        saturated = int((scan.data >= limit).sum())
+        print(f"  {scan.name:8s} {scan.nmod} modules x {scan.data.shape[1]} frames"
+              f" | lost frames {lost}, empty frames {empty}, repeated frames {repeated},"
+              f" saturated values {saturated}")
+        return lost + empty + repeated + saturated
     fn = scan.header["frameNumber"].astype(np.int64)
     jumps = int((np.diff(fn, axis=1) != 1).sum())
     empty = int((scan.data.max(axis=2) == 0).sum())
@@ -493,7 +550,7 @@ def open_viewers(scans, fit_before, fit_after):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("folder", type=Path, help="folder with the trimming output")
+    ap.add_argument("folder", type=Path, help="folder with the trimming output, or a trimming run file (.h5)")
     ap.add_argument("--name", help="base file name, e.g. standard_defaultGain_8000eV_200V_1000ms "
                                    "(found automatically if the folder holds one run)")
     ap.add_argument("--index", type=int, help="file index (found automatically)")
@@ -525,44 +582,55 @@ def main(argv=None):
     import matplotlib.pyplot as plt
 
     folder = args.folder.expanduser()
-    base, index = find_run(folder, args.name, args.index, args.counter)
-    prefixes = scan_prefixes(folder, base, index, args.counter)
-    print(f"Run {base}, index {index}, in {folder}")
+    run_file = folder if folder.is_file() else None
+    if run_file is not None:
+        base, index, serials_all, scans, fit_before, fit_after, trim_all = read_run_file(run_file)
+        print(f"Run {base}, index {index}, in {run_file}")
+    else:
+        base, index = find_run(folder, args.name, args.index, args.counter)
+        prefixes = scan_prefixes(folder, base, index, args.counter)
+        print(f"Run {base}, index {index}, in {folder}")
 
-    # ------------------------------------------------------------- scans
-    thr0, thr1, thrstep = args.thr
-    ranges = {"thr": (thr0, thr1, thrstep),
-              "trimmed": (thr0 + args.test_offset, thr1 + args.test_offset, thrstep),
-              "vtrim": tuple(args.vtrim), "trimbit": tuple(args.trimbits)}
-    scans = {}
-    for key in ("thr", "vtrim", "trimbit", "trimmed"):
-        scan = read_scan(folder, prefixes[key], index, key) if key in prefixes else None
-        if scan is None:
-            print(f"  no {key} scan found")
-            continue
-        scan.x = scan_values(*ranges[key], scan.data.shape[1], key)
-        scans[key] = scan
+        thr0, thr1, thrstep = args.thr
+        ranges = {"thr": (thr0, thr1, thrstep),
+                  "trimmed": (thr0 + args.test_offset, thr1 + args.test_offset, thrstep),
+                  "vtrim": tuple(args.vtrim), "trimbit": tuple(args.trimbits)}
+        scans = {}
+        for key in ("thr", "vtrim", "trimbit", "trimmed"):
+            scan = read_scan(folder, prefixes[key], index, key) if key in prefixes else None
+            if scan is None:
+                print(f"  no {key} scan found")
+                continue
+            scan.x = scan_values(*ranges[key], scan.data.shape[1], key)
+            scans[key] = scan
     if not scans:
         raise SystemExit("no scans found")
     first = next(iter(scans.values()))
     nmod_all = first.nmod
+    if run_file is None:
+        serials_all = first.header["modId"][:, 0]
+        fit_before = read_fit_files(folder, prefixes["thr"], index, nmod_all)
+        fit_after = read_fit_files(folder, prefixes["trimmed"], index, nmod_all) if "trimmed" in prefixes else None
+        trim_all = []
+        for sn in serials_all:
+            f = folder / f"{base}_{index}.sn{int(sn):04d}"
+            trim_all.append(read_trimbit_file(f) if f.exists() else None)
     numbers = [i for i in range(nmod_all) if i not in args.skip]
     if not numbers:
         raise SystemExit("--skip leaves no modules")
     if len(numbers) != nmod_all:
         print(f"  skipping module(s) {[i for i in range(nmod_all) if i in args.skip]}")
         for scan in scans.values():
-            scan.data, scan.header = scan.data[numbers], scan.header[numbers]
+            scan.take(numbers)
     nmod = len(numbers)
-    serials = first.header["modId"][:, 0]
+    serials = np.asarray(serials_all)[numbers]
+    trim = [trim_all[i] for i in numbers]
 
-    print("\nRaw files")
+    print("\nRecorded scans" if run_file is not None else "\nRaw files")
     problems = sum(check_scan(s) for s in scans.values())
     print("  no problems found" if problems == 0 else f"  {problems} problem(s), see above")
 
     # -------------------------------------------------------------- fits
-    fit_before = read_fit_files(folder, prefixes["thr"], index, nmod_all)
-    fit_after = read_fit_files(folder, prefixes["trimmed"], index, nmod_all) if "trimmed" in prefixes else None
     fit_before = fit_before[numbers] if fit_before is not None else None
     fit_after = fit_after[numbers] if fit_after is not None else None
     if args.refit:
@@ -580,7 +648,8 @@ def main(argv=None):
         fit_before = refit(scans["thr"], nph, args.flex0) if "thr" in scans else None
         fit_after = refit(scans["trimmed"], nph, args.flex0) if "trimmed" in scans else None
     elif fit_before is None and fit_after is None:
-        print("\nNo thrdisp .dat files found; use --refit to fit the scans")
+        print("\nNo fits found; use --refit to fit the scans" if run_file is not None
+              else "\nNo thrdisp .dat files found; use --refit to fit the scans")
 
     if fit_before is not None and not (fit_before["flex"] > 0).any():
         print("\nNo channel could be fitted in the scan before trimming; leaving it out")
@@ -590,10 +659,6 @@ def main(argv=None):
         fit_after = None
 
     # ---------------------------------------------------------- trimbits
-    trim = []
-    for sn in serials:
-        f = folder / f"{base}_{index}.sn{int(sn):04d}"
-        trim.append(read_trimbit_file(f) if f.exists() else None)
     if all(t is None for t in trim):
         print("\nNo trimbit files found")
     else:

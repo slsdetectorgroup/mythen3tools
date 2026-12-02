@@ -1,134 +1,75 @@
-from slsdet import Mythen3,detectorSettings
-from slsdet.lookup import view, find
+#!/usr/bin/env python
+"""Trim the detector as a configuration file says.
 
-from patterntools.zmqreceiver import ZmqReceiver
-from detConf_module import *
-from trimming import *
+    python scripts/trimAll.py                  (scripts/trimAll.toml)
+    python scripts/trimAll.py other.toml
 
+The configuration (see trimAll.toml and trimming/trimconfig.py) gives the
+detector settings, the gain modes to trim and the steps to run. With
+"threshold" among the steps a new run is started for every gain mode;
+without it the steps are run on the existing run file, so a step is run
+again by commenting out the ones before it. With analyze_only no detector is
+needed.
+"""
 
-energy=8000
-#5400
-exptime=0.1
-findex=103
-# Expected plateau counts for the noise cut of the S-curve fit. None takes the
-# cut from the data (fit_scurve.auto_fit_range). To force the old cut give one
-# number, or a list with one entry per module (None entries stay automatic).
-nph=None
-#nph=[3000,1200, 1200,1200, 1200,1200, 1200,1200 ]#,4000, 4000, 3000]
-#nph=[4000, 4000]
-#chanmask=[[],[]]
-chanmask=[[],[],[],[],[],[],[],[]]
-#chanmask[0]=list(range(512,578))+list(range(630,680))+list(range(128*6,128*7))+list(range(128*9, 128*10))
-#chanmask[2]=range(128*2, 128*3)
+import sys
+from pathlib import Path
 
-d= Mythen3()
-rx=makeReceiver(d)
-d.exptime=exptime
-d.findex=findex
-d.dacs.vicin=1500
-fpath='/mnt/ssd/mythen'
-d.fwrite=1
+ROOT = Path(__file__).resolve().parents[1]
+for _sub in ("", "patterntools", "analysis", "detector", "plotting", "trimming"):
+    if str(ROOT / _sub) not in sys.path:
+        sys.path.insert(0, str(ROOT / _sub))
 
-d.highvoltage=200
-
-d.stopReceiver()
-d.rx_zmqstream=1
-d.rx_zmqfreq=1
+import trimconfig  # noqa: E402
+from trimrun import StepError  # noqa: E402
 
 
-for igain in range(0,1):
-    if igain==0:
-        minthr=1400
-        setDefaultMode(d)
-        gain="defaultGain"
-        d.settings=detectorSettings.STANDARD
-        sett="standard"
-
-    if igain==1:
-        minthr=2400
-        setHighestGainMode(d)
-        gain="highestGain"
-        d.settings=detectorSettings.HIGHGAIN
-        sett="highgain"
-   
-    if igain==2:
-        minthr=1800
-        setLowGainMode(d)
-        gain="lowGain"
-        d.settings=detectorSettings.STANDARD
-        sett="standard"
-    """
-    if igain==3:
-        #d.setGainCaps(0)
-        setSuperHighGainMode(d)
-        gain="superHighGain"
-    
-    if igain==4:
-        setLowestGainMode(d)
-        gain="lowestGain"
-    """
-    
-    """
-    M3_C10pre
-
-    M3_C15sh
-
-    M3_C30sh
-    
-    M3_C50sh
-    
-    M3_C225ACsh
-
-    M3_C15pre    
-    """
-   
-            
-
-    d.fpath=fpath+sett+'/'+gain+'/'
-    ff=sett+'_'+gain+'_'+str(energy)+'eV_200V_'+str(int(1000*exptime))+'ms'
-
-    print(d.fpath, ff)
-    d.fname=ff
-    #print(d.hostname)
-
-    d.fwrite=1
+_viewers = []   # scan viewers, kept alive so that the figures stay interactive
 
 
-        
-    d.counters=[0,1,2]
-    maxthr=900
-    thrstep=-5
-    nsigma=3
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) > 1 or (argv and argv[0] in ("-h", "--help")):
+        raise SystemExit(__doc__)
+    try:
+        cfg = trimconfig.load_config(argv[0] if argv else Path(__file__).with_suffix(".toml"))
+    except (trimconfig.ConfigError, FileNotFoundError) as e:
+        raise SystemExit(f"Configuration: {e}")
+    print("Configuration", cfg["source_file"], "steps", cfg["steps"],
+          "(analysis only)" if cfg["analyze_only"] else "")
+    if not cfg["plot"]:
+        import matplotlib
+        matplotlib.use("Agg")
 
-    ind=d.findex
-
-        #if igain==0:
-    vth,vtrim,trimbits=trim(ff, d,rx,minthr, maxthr, thrstep,nph, nsigma, chanmask, 1)
-    """
+    runs = []
+    try:
+        if cfg["analyze_only"]:
+            import trimanalysis
+            for gain in cfg["gains"]:
+                run, viewers = trimanalysis.analyze_config(cfg, gain)     # needs no slsdet
+                runs.append(run)
+                _viewers.extend(viewers)
         else:
-            d.trimval=0
-            for ic in range(1):
-                d.findex=ind
-                d.fname=ff+'_TB0_c'+str(ic)
-                d.counters=[ic]
-                d.dacs.vth1=2800
-                d.dacs.vth2=2800
-                d.dacs.vth3=2800    
-                if ic==0:
-                    dac=dacIndex.VTH1
-                elif ic==1:
-                    dac=dacIndex.VTH2
-                elif ic==2:
-                    dac=dacIndex.VTH3
-                print("*** Threshold scan counter",ic)
-                data_thr= scan(d,rx,dac, minthr, maxthr, thrstep)
-    """
+            from slsdet import Mythen3, detectorSettings
+            import trimming
+            d = Mythen3()
+            rx = trimming.makeReceiver(d)
+            try:
+                for gain in cfg["gains"]:
+                    runs.append(trimming.trim_config(d, rx, cfg, gain))
+            finally:
+                # leave the detector in the default mode
+                trimming.setDefaultMode(d)
+                d.settings = detectorSettings.STANDARD
+                d.counters = [0]
+    except (StepError, trimconfig.ConfigError) as e:
+        raise SystemExit(f"Stopped: {e}")
 
-setDefaultMode(d)
-#d.setGainCaps(int(slsdet.M3_GainCaps.M3_C30sh)|int(slsdet.M3_GainCaps.M3_C15pre))
-d.settings=detectorSettings.STANDARD
+    if cfg["plot"] and not (sys.flags.interactive or hasattr(sys, "ps1")):
+        import matplotlib.pyplot as plt
+        plt.show()
+    return runs
 
 
-d.counters=[0]
-
-#d.highvoltage=0
+if __name__ == "__main__":
+    main()
