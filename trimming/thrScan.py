@@ -133,11 +133,13 @@ def acquireFrame(d,rx, ax1=None, verbose=False):
         ax1.plot(aa)
     return data
    
-def scan(d,rx,dac, minthr, maxthr, thrstep, progress=True):
+def scan(d,rx,dac, minthr, maxthr, thrstep, progress=True, return_valid=False):
     """Step dac from minthr to maxthr and return (nmod, nsteps, nchan) counts.
 
     Shows a tqdm progress bar over the steps when tqdm is installed and
-    progress is True."""
+    progress is True. With return_valid the result is (counts, valid), where
+    valid (nmod, nsteps) is False for a frame that was not received; its
+    counts are zero."""
     sp=scanParameters()
 
     d.rx_zmqstream=1
@@ -159,6 +161,7 @@ def scan(d,rx,dac, minthr, maxthr, thrstep, progress=True):
     threshold=np.arange(minthr,maxthr+thrstep,thrstep)
     nrow = len(threshold)
     data_thr = np.zeros((nmod,nrow,ncol), dtype =  to_dtype(d.dr))
+    valid = np.zeros((nmod,nrow), dtype = bool)
     d.setScan(sp)
 
     
@@ -228,6 +231,7 @@ def scan(d,rx,dac, minthr, maxthr, thrstep, progress=True):
             if data[imod+i*nmod] is not None:
                 if fn<data_thr.shape[1]:
                     data_thr[imod,fn]=data[imod+i*nmod]
+                    valid[imod,fn]=True
                 else:
                     print(f"step {i} module {imod}: frame {fn} outside the scan", header[imod+i*nmod])
             else:
@@ -245,6 +249,8 @@ def scan(d,rx,dac, minthr, maxthr, thrstep, progress=True):
         overhead=t_loop-exposure-settle
         print(f"{name}: {nsteps} steps in {t_loop:.2f} s = exposure {exposure:.2f} s"
               f" + settle {settle:.2f} s + overhead {overhead:.2f} s ({1e3*overhead/nsteps:.1f} ms/step)")
+    if return_valid:
+        return data_thr, valid
     return data_thr
 
 

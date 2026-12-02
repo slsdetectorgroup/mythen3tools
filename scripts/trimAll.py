@@ -27,7 +27,9 @@ d.exptime=exptime
 d.findex=findex
 d.dacs.vicin=1500
 fpath='/mnt/ssd/mythen'
-d.fwrite=1
+# trim() stores the scans and results in <fpath>/<name>_<findex>.h5 and turns
+# the raw files of the receiver off. Single steps can be run again with
+# scripts/trimSteps.py.
 
 d.highvoltage=200
 
@@ -90,8 +92,6 @@ for igain in range(0,1):
     print(d.fpath, ff)
     d.fname=ff
     #print(d.hostname)
-
-    d.fwrite=1
 
 
         
